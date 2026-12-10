@@ -1,0 +1,14 @@
+.git
+.idea
+.gradle
+.tools
+.pnpm-store
+**/build
+**/node_modules
+**/dist
+**/playwright-report
+**/test-results
+.env
+.env.*
+!.env.example
+*.log
