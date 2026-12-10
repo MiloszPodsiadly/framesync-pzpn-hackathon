@@ -1,0 +1,13 @@
+.gradle/
+**/build/
+.idea/
+.env
+.env.*
+!.env.example
+.tools/
+node_modules/
+.pnpm-store/
+frontend/dist/
+frontend/playwright-report/
+frontend/test-results/
+*.log
