@@ -5,9 +5,16 @@
 .env.*
 !.env.example
 .tools/
+.datasets/
+.jury-work/
+.jury-results/
+.jury-credentials/
+.jury-scratch/
+*.task-token
 node_modules/
 .pnpm-store/
 frontend/dist/
 frontend/playwright-report/
 frontend/test-results/
+__pycache__/
 *.log

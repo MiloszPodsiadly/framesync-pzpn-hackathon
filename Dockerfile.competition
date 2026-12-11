@@ -1,0 +1,6 @@
+FROM eclipse-temurin:25.0.5.1_2-jre-noble
+WORKDIR /opt/framesync
+COPY --chown=10000:10000 backend/offline-runner/build/install/framesync-offline/lib/ ./lib/
+COPY LICENSE ./LICENSE
+USER 10000:10000
+ENTRYPOINT ["java", "-Xms32m", "-Xmx384m", "-XX:ActiveProcessorCount=2", "-cp", "/opt/framesync/lib/*", "com.framesync.offline.OfflineRunner"]

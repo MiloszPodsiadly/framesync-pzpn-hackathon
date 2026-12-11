@@ -15,7 +15,35 @@ public record RoundOnlyProblem(
     List<TelevisionPick> televisionPicks,
     List<SameRoundHomeConflict> sameRoundHomeConflicts,
     int maximumHomeAwayStreak,
-    OptionalInt firstHalfRoundCount) {
+    OptionalInt firstHalfRoundCount,
+    boolean allowByes,
+    boolean mirrored,
+    List<RoundRestriction> restrictions) {
+  public RoundOnlyProblem(
+      List<TeamId> teamIds,
+      List<Integer> roundNumbers,
+      RoundRobinFormat format,
+      List<TelevisionPick> televisionPicks,
+      List<SameRoundHomeConflict> sameRoundHomeConflicts,
+      int maximumHomeAwayStreak,
+      OptionalInt firstHalfRoundCount) {
+    this(
+        teamIds,
+        roundNumbers,
+        format,
+        televisionPicks,
+        sameRoundHomeConflicts,
+        maximumHomeAwayStreak,
+        firstHalfRoundCount,
+        false,
+        false,
+        List.of());
+  }
+
+  public int roundsPerLeg() {
+    return teamIds.size() - (teamIds.size() % 2 == 0 ? 1 : 0);
+  }
+
   public RoundOnlyProblem {
     Objects.requireNonNull(teamIds, "teamIds");
     Objects.requireNonNull(roundNumbers, "roundNumbers");
@@ -27,8 +55,9 @@ public record RoundOnlyProblem(
     roundNumbers = List.copyOf(roundNumbers);
     televisionPicks = List.copyOf(televisionPicks);
     sameRoundHomeConflicts = List.copyOf(sameRoundHomeConflicts);
+    restrictions = List.copyOf(restrictions);
 
-    if (teamIds.size() < 2 || teamIds.size() % 2 != 0) {
+    if (teamIds.size() < 2 || (teamIds.size() % 2 != 0 && !allowByes)) {
       throw new IllegalArgumentException(
           "Round-robin planning requires an even team count of at least two");
     }
@@ -42,7 +71,11 @@ public record RoundOnlyProblem(
       throw new IllegalArgumentException("Maximum home/away streak must be positive");
     }
 
-    int expectedRounds = (format == RoundRobinFormat.SINGLE ? 1 : 2) * (teamIds.size() - 1);
+    int roundsPerLeg = teamIds.size() - (teamIds.size() % 2 == 0 ? 1 : 0);
+    int expectedRounds = (format == RoundRobinFormat.SINGLE ? 1 : 2) * roundsPerLeg;
+    if (mirrored && format != RoundRobinFormat.DOUBLE) {
+      throw new IllegalArgumentException("Mirroring requires two legs");
+    }
     if (roundNumbers.size() != expectedRounds) {
       throw new IllegalArgumentException(
           "Expected " + expectedRounds + " rounds for " + teamIds.size() + " teams in " + format);
@@ -72,6 +105,54 @@ public record RoundOnlyProblem(
       if (!knownTeams.contains(conflict.firstTeamId())
           || !knownTeams.contains(conflict.secondTeamId())) {
         throw new IllegalArgumentException("Home conflict references an unknown team");
+      }
+    }
+    Set<String> restrictionIds = new HashSet<>();
+    for (RoundRestriction restriction : restrictions) {
+      if (restriction.id() == null
+          || restriction.id().isEmpty()
+          || !restrictionIds.add(restriction.id())) {
+        throw new IllegalArgumentException("Round restriction IDs must be unique and nonempty");
+      }
+      List<TeamId> references;
+      List<Integer> restrictedRounds = List.of();
+      switch (restriction) {
+        case RoundRestriction.Tv tv -> {
+          references = List.of(tv.pick().firstTeamId(), tv.pick().secondTeamId());
+          restrictedRounds = List.of(tv.pick().roundNumber());
+        }
+        case RoundRestriction.SecurityPair pair ->
+            references = List.of(pair.pair().firstTeamId(), pair.pair().secondTeamId());
+        case RoundRestriction.HomeWindow window -> {
+          references = List.of(window.team());
+          restrictedRounds = window.rounds();
+        }
+        case RoundRestriction.ForbiddenMatch forbidden -> {
+          references = List.of(forbidden.pair().first(), forbidden.pair().second());
+          restrictedRounds = forbidden.rounds();
+        }
+        case RoundRestriction.Separation separation -> {
+          references =
+              List.of(
+                  separation.first().first(),
+                  separation.first().second(),
+                  separation.second().first(),
+                  separation.second().second());
+          if (separation.minimumGap() < 1) {
+            throw new IllegalArgumentException("Minimum separation must be positive");
+          }
+        }
+        case RoundRestriction.SecurityGroup group -> {
+          references = group.teams();
+          if (references.size() < 3
+              || new HashSet<>(references).size() != references.size()
+              || group.maximumHome() < 0) {
+            throw new IllegalArgumentException("Invalid security group");
+          }
+        }
+      }
+      if (!knownTeams.containsAll(references) || !uniqueRounds.containsAll(restrictedRounds)) {
+        throw new IllegalArgumentException("Round restriction references an unknown team or round");
       }
     }
     if (firstHalfRoundCount.isPresent()) {

@@ -12,6 +12,7 @@ import com.framesync.domain.RoundSchedulingReason;
 import com.framesync.domain.RoundSchedulingResult;
 import com.framesync.domain.RoundSolverTiming;
 import com.framesync.domain.SolverStatus;
+import com.framesync.offline.official.OfficialOfflineRunner;
 import com.framesync.scheduling.CpSatRoundScheduleSolver;
 import com.framesync.scheduling.SolverOptions;
 import java.io.IOException;
@@ -33,7 +34,10 @@ public final class OfflineRunner {
   private OfflineRunner() {}
 
   public static void main(String[] args) {
-    int exitCode = run(args, System.in, System.out, System.err);
+    int exitCode =
+        OfficialOfflineRunner.isOfficialCommand(args)
+            ? OfficialOfflineRunner.run(args, System.err)
+            : run(args, System.in, System.out, System.err);
     if (exitCode != 0) {
       System.exit(exitCode);
     }

@@ -1,0 +1,12 @@
+**
+!Dockerfile.competition
+!LICENSE
+!backend/
+!backend/offline-runner/
+!backend/offline-runner/build/
+!backend/offline-runner/build/install/
+!backend/offline-runner/build/install/framesync-offline/
+!backend/offline-runner/build/install/framesync-offline/lib/
+!backend/offline-runner/build/install/framesync-offline/lib/*.jar
+backend/offline-runner/build/install/framesync-offline/lib/ortools-darwin-*.jar
+backend/offline-runner/build/install/framesync-offline/lib/ortools-win32-*.jar
