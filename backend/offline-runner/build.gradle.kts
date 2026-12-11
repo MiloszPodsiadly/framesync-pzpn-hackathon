@@ -19,6 +19,9 @@ application {
 
 tasks.named<Test>("test") {
     dependsOn(tasks.named("installDist"))
+    testLogging {
+        showStandardStreams = true
+    }
     systemProperty(
         "framesync.offline.distribution",
         layout.buildDirectory.dir("install/framesync-offline").get().asFile.absolutePath,

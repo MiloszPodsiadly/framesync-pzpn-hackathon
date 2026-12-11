@@ -27,6 +27,7 @@ import java.util.Map;
 
 /** Complete CP-SAT formulation for round-only single and double round-robin problems. */
 public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
+  private static final int DEADLINE_CHECK_INTERVAL = 128;
   private final SolverOptions options;
 
   public CpSatRoundScheduleSolver(SolverOptions options) {
@@ -59,31 +60,61 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
           error);
     }
     long nativeInitializedAt = System.nanoTime();
-
-    long modelBuildStartedAt = System.nanoTime();
-    List<TeamId> teams =
-        problem.teamIds().stream().sorted(Comparator.comparing(TeamId::value)).toList();
-    List<Integer> rounds = problem.roundNumbers().stream().sorted().toList();
-    CpModel model = new CpModel();
-    Map<ArcRound, BoolVar> variables = new HashMap<>();
-    for (TeamId home : teams) {
-      for (TeamId away : teams) {
-        if (home.equals(away)) {
-          continue;
-        }
-        for (int round : rounds) {
-          variables.put(new ArcRound(home, away, round), model.newBoolVar("x_" + variables.size()));
-        }
-      }
+    Duration nativeInitialization = Duration.ofNanos(nativeInitializedAt - initializationStartedAt);
+    if (deadline.isExpired()) {
+      return unresolvedResult(
+          startedAt,
+          nativeInitialization,
+          Duration.ZERO,
+          "End-to-end deadline expired during native initialization");
     }
 
-    addPairCoverage(model, variables, teams, rounds, problem.format());
-    addOneMatchPerTeamPerRound(model, variables, teams, rounds);
-    addTelevisionPicks(model, variables, problem.televisionPicks());
-    addSameRoundHomeConflicts(model, variables, problem.sameRoundHomeConflicts(), teams, rounds);
-    addMaximumHomeAwayStreak(model, variables, teams, rounds, problem.maximumHomeAwayStreak());
-    if (problem.firstHalfRoundCount().isPresent()) {
-      addFirstHalfSplit(model, variables, teams, rounds, problem.firstHalfRoundCount().getAsInt());
+    long modelBuildStartedAt = System.nanoTime();
+    List<TeamId> teams;
+    List<Integer> rounds;
+    CpModel model;
+    Map<ArcRound, BoolVar> variables = new HashMap<>();
+    long modelOperation = 0;
+    try {
+      ensureDeadline(deadline, "before model construction");
+      teams = problem.teamIds().stream().sorted(Comparator.comparing(TeamId::value)).toList();
+      ensureDeadline(deadline, "while ordering team IDs");
+      rounds = problem.roundNumbers().stream().sorted().toList();
+      ensureDeadline(deadline, "while ordering rounds");
+      model = new CpModel();
+      for (TeamId home : teams) {
+        for (TeamId away : teams) {
+          if (home.equals(away)) {
+            continue;
+          }
+          for (int round : rounds) {
+            if (++modelOperation % DEADLINE_CHECK_INTERVAL == 0) {
+              ensureDeadline(deadline, "while creating round variables");
+            }
+            variables.put(
+                new ArcRound(home, away, round), model.newBoolVar("x_" + variables.size()));
+          }
+        }
+      }
+
+      addPairCoverage(model, variables, teams, rounds, problem.format(), deadline);
+      addOneMatchPerTeamPerRound(model, variables, teams, rounds, deadline);
+      addTelevisionPicks(model, variables, problem.televisionPicks(), deadline);
+      addSameRoundHomeConflicts(
+          model, variables, problem.sameRoundHomeConflicts(), teams, rounds, deadline);
+      addMaximumHomeAwayStreak(
+          model, variables, teams, rounds, problem.maximumHomeAwayStreak(), deadline);
+      if (problem.firstHalfRoundCount().isPresent()) {
+        addFirstHalfSplit(
+            model, variables, teams, rounds, problem.firstHalfRoundCount().getAsInt(), deadline);
+      }
+      ensureDeadline(deadline, "after model construction");
+    } catch (DeadlineExpiredDuringModelBuild exception) {
+      return unresolvedResult(
+          startedAt,
+          nativeInitialization,
+          Duration.ofNanos(Math.max(0, System.nanoTime() - modelBuildStartedAt)),
+          exception.getMessage());
     }
     long modelBuiltAt = System.nanoTime();
 
@@ -112,7 +143,15 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     SolverStatus status = SolverStatusMapper.from(cpStatus);
     List<RoundMatchAssignment> assignments = new ArrayList<>();
     if (status.hasSolution()) {
+      long extractionOperation = 0;
       for (Map.Entry<ArcRound, BoolVar> entry : variables.entrySet()) {
+        if (++extractionOperation % DEADLINE_CHECK_INTERVAL == 0 && deadline.isExpired()) {
+          return unresolvedResult(
+              startedAt,
+              Duration.ofNanos(nativeInitializedAt - initializationStartedAt),
+              Duration.ofNanos(modelBuiltAt - modelBuildStartedAt),
+              "End-to-end deadline expired while collecting the solver incumbent");
+        }
         if (solver.booleanValue(entry.getValue())) {
           ArcRound selected = entry.getKey();
           assignments.add(
@@ -162,21 +201,33 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         List.of(diagnostic));
   }
 
+  private static void ensureDeadline(RoundScheduleDeadline deadline, String phase) {
+    if (deadline.isExpired()) {
+      throw new DeadlineExpiredDuringModelBuild("End-to-end deadline expired " + phase);
+    }
+  }
+
   private static void addPairCoverage(
       CpModel model,
       Map<ArcRound, BoolVar> variables,
       List<TeamId> teams,
       List<Integer> rounds,
-      RoundRobinFormat format) {
+      RoundRobinFormat format,
+      RoundScheduleDeadline deadline) {
     int pairOccurrences = format == RoundRobinFormat.SINGLE ? 1 : 2;
+    long operation = 0;
     for (int first = 0; first < teams.size(); first++) {
       TeamId a = teams.get(first);
       for (int second = first + 1; second < teams.size(); second++) {
+        ensureDeadline(deadline, "while adding pair coverage");
         TeamId b = teams.get(second);
         List<BoolVar> pairVariables = new ArrayList<>();
         List<BoolVar> firstHosts = new ArrayList<>();
         List<BoolVar> secondHosts = new ArrayList<>();
         for (int round : rounds) {
+          if (++operation % DEADLINE_CHECK_INTERVAL == 0) {
+            ensureDeadline(deadline, "while adding pair coverage");
+          }
           pairVariables.add(variables.get(new ArcRound(a, b, round)));
           pairVariables.add(variables.get(new ArcRound(b, a, round)));
           firstHosts.add(variables.get(new ArcRound(a, b, round)));
@@ -192,9 +243,14 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
   }
 
   private static void addOneMatchPerTeamPerRound(
-      CpModel model, Map<ArcRound, BoolVar> variables, List<TeamId> teams, List<Integer> rounds) {
+      CpModel model,
+      Map<ArcRound, BoolVar> variables,
+      List<TeamId> teams,
+      List<Integer> rounds,
+      RoundScheduleDeadline deadline) {
     for (TeamId team : teams) {
       for (int round : rounds) {
+        ensureDeadline(deadline, "while adding team-round coverage");
         List<BoolVar> incidentVariables = new ArrayList<>();
         for (TeamId opponent : teams) {
           if (!team.equals(opponent)) {
@@ -208,8 +264,12 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
   }
 
   private static void addTelevisionPicks(
-      CpModel model, Map<ArcRound, BoolVar> variables, List<TelevisionPick> picks) {
+      CpModel model,
+      Map<ArcRound, BoolVar> variables,
+      List<TelevisionPick> picks,
+      RoundScheduleDeadline deadline) {
     for (TelevisionPick pick : picks) {
+      ensureDeadline(deadline, "while adding television picks");
       if (pick.homeTeamId().isPresent()) {
         TeamId home = pick.homeTeamId().get();
         TeamId away = home.equals(pick.firstTeamId()) ? pick.secondTeamId() : pick.firstTeamId();
@@ -231,12 +291,14 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       Map<ArcRound, BoolVar> variables,
       List<SameRoundHomeConflict> conflicts,
       List<TeamId> teams,
-      List<Integer> rounds) {
+      List<Integer> rounds,
+      RoundScheduleDeadline deadline) {
     for (SameRoundHomeConflict conflict : conflicts) {
       for (int round : rounds) {
+        ensureDeadline(deadline, "while adding same-round home conflicts");
         List<BoolVar> homeVariables = new ArrayList<>();
-        addHomeVariables(homeVariables, variables, conflict.firstTeamId(), round, teams);
-        addHomeVariables(homeVariables, variables, conflict.secondTeamId(), round, teams);
+        addHomeVariables(homeVariables, variables, conflict.firstTeamId(), round, teams, deadline);
+        addHomeVariables(homeVariables, variables, conflict.secondTeamId(), round, teams, deadline);
         model.addLessOrEqual(sum(homeVariables), 1);
       }
     }
@@ -247,16 +309,19 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       Map<ArcRound, BoolVar> variables,
       List<TeamId> teams,
       List<Integer> rounds,
-      int maximumStreak) {
+      int maximumStreak,
+      RoundScheduleDeadline deadline) {
     int windowLength = maximumStreak + 1;
     if (windowLength > rounds.size()) {
       return;
     }
     for (TeamId team : teams) {
       for (int start = 0; start + windowLength <= rounds.size(); start++) {
+        ensureDeadline(deadline, "while adding home-away streak constraints");
         List<BoolVar> homeVariables = new ArrayList<>();
         for (int offset = 0; offset < windowLength; offset++) {
-          addHomeVariables(homeVariables, variables, team, rounds.get(start + offset), teams);
+          addHomeVariables(
+              homeVariables, variables, team, rounds.get(start + offset), teams, deadline);
         }
         LinearExpr homeCount = sum(homeVariables);
         model.addGreaterOrEqual(homeCount, 1);
@@ -270,10 +335,12 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       Map<ArcRound, BoolVar> variables,
       List<TeamId> teams,
       List<Integer> rounds,
-      int firstHalfRoundCount) {
+      int firstHalfRoundCount,
+      RoundScheduleDeadline deadline) {
     for (int first = 0; first < teams.size(); first++) {
       TeamId a = teams.get(first);
       for (int second = first + 1; second < teams.size(); second++) {
+        ensureDeadline(deadline, "while adding first-half constraints");
         TeamId b = teams.get(second);
         List<BoolVar> pairFirstHalf = new ArrayList<>();
         for (int round : rounds) {
@@ -292,8 +359,13 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       Map<ArcRound, BoolVar> variables,
       TeamId team,
       int round,
-      List<TeamId> teams) {
+      List<TeamId> teams,
+      RoundScheduleDeadline deadline) {
+    long operation = 0;
     for (TeamId opponent : teams) {
+      if (++operation % DEADLINE_CHECK_INTERVAL == 0) {
+        ensureDeadline(deadline, "while enumerating home variables");
+      }
       if (!team.equals(opponent)) {
         target.add(variables.get(new ArcRound(team, opponent, round)));
       }
@@ -305,4 +377,12 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
   }
 
   private record ArcRound(TeamId home, TeamId away, int roundNumber) {}
+
+  private static final class DeadlineExpiredDuringModelBuild extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    private DeadlineExpiredDuringModelBuild(String message) {
+      super(message, null, false, false);
+    }
+  }
 }

@@ -2,6 +2,7 @@ package com.framesync.application.usecase;
 
 import com.framesync.application.port.out.RoundScheduleDeadline;
 import com.framesync.application.port.out.RoundScheduleSolver;
+import com.framesync.application.validation.RoundScheduleValidationDeadlineExceededException;
 import com.framesync.application.validation.RoundScheduleValidationReport;
 import com.framesync.application.validation.RoundScheduleValidator;
 import com.framesync.domain.RoundOnlyProblem;
@@ -43,7 +44,15 @@ public final class SolveRoundOnlyScheduleUseCase {
     }
 
     long validationStartedAt = System.nanoTime();
-    RoundScheduleValidationReport report = validator.validate(problem, result.assignments());
+    RoundScheduleValidationReport report;
+    try {
+      report = validator.validate(problem, result.assignments(), deadline);
+    } catch (RoundScheduleValidationDeadlineExceededException exception) {
+      Duration validationDuration =
+          Duration.ofNanos(Math.max(0, System.nanoTime() - validationStartedAt));
+      return new RoundScheduleExecutionResult(
+          unresolved(result, exception.getMessage()), Optional.empty(), validationDuration);
+    }
     Duration validationDuration =
         Duration.ofNanos(Math.max(0, System.nanoTime() - validationStartedAt));
     if (deadline.isExpired()) {

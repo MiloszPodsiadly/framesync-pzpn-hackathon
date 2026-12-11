@@ -16,9 +16,6 @@ import java.util.OptionalInt;
 
 /** Decoder for the private local protocol; it is not a jury API adapter. */
 public final class OfflineRequestParser {
-  private static final long DEFAULT_TOTAL_BUDGET_MILLIS = 60_000;
-  private static final long DEFAULT_MAX_SEARCH_MILLIS = 45_000;
-  private static final long DEFAULT_RESPONSE_RESERVE_MILLIS = 10_000;
   private final ObjectMapper objectMapper =
       new ObjectMapper().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
 
@@ -101,24 +98,17 @@ public final class OfflineRequestParser {
 
   private static OfflineRunSettings parseRunSettings(JsonNode node) {
     if (node == null || node.isNull()) {
-      return defaults();
+      return OfflineRunSettings.localDefaults();
     }
     requireObject(node, "runBudget");
-    long totalMillis = optionalLong(node, "totalBudgetMillis", DEFAULT_TOTAL_BUDGET_MILLIS);
-    long searchMillis = optionalLong(node, "maxSearchMillis", DEFAULT_MAX_SEARCH_MILLIS);
+    long totalMillis = optionalLong(node, "totalBudgetMillis", Duration.ofSeconds(60).toMillis());
+    long searchMillis = optionalLong(node, "maxSearchMillis", Duration.ofSeconds(45).toMillis());
     long reserveMillis =
-        optionalLong(node, "responseReserveMillis", DEFAULT_RESPONSE_RESERVE_MILLIS);
+        optionalLong(node, "responseReserveMillis", Duration.ofSeconds(10).toMillis());
     return new OfflineRunSettings(
         Duration.ofMillis(totalMillis),
         Duration.ofMillis(searchMillis),
         Duration.ofMillis(reserveMillis));
-  }
-
-  private static OfflineRunSettings defaults() {
-    return new OfflineRunSettings(
-        Duration.ofMillis(DEFAULT_TOTAL_BUDGET_MILLIS),
-        Duration.ofMillis(DEFAULT_MAX_SEARCH_MILLIS),
-        Duration.ofMillis(DEFAULT_RESPONSE_RESERVE_MILLIS));
   }
 
   private static JsonNode requiredArray(JsonNode parent, String name) {

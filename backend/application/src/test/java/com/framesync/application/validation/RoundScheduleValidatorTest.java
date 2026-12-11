@@ -3,18 +3,38 @@ package com.framesync.application.validation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.framesync.application.port.out.RoundScheduleDeadline;
 import com.framesync.domain.Ids.TeamId;
 import com.framesync.domain.RoundMatchAssignment;
 import com.framesync.domain.RoundOnlyProblem;
 import com.framesync.domain.SameRoundHomeConflict;
 import com.framesync.domain.TelevisionPick;
 import com.framesync.domain.testing.RoundOnlyProblemTestFactory;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class RoundScheduleValidatorTest {
   private final RoundScheduleValidator validator = new RoundScheduleValidator();
+
+  @Test
+  void stopsValidationWhenTheSharedDeadlineHasExpired() {
+    List<TeamId> teams = RoundOnlyProblemTestFactory.teams("team-", 8);
+    RoundOnlyProblem problem =
+        RoundOnlyProblemTestFactory.singleRoundRobin(teams, List.of(), List.of(), 3);
+    RoundScheduleDeadline expiredDeadline =
+        new RoundScheduleDeadline(
+            System.nanoTime() - Duration.ofSeconds(2).toNanos(),
+            Duration.ofSeconds(1),
+            Duration.ZERO);
+
+    assertThatThrownBy(
+            () ->
+                validator.validate(
+                    problem, RoundOnlyProblemTestFactory.eightTeamWitness(teams), expiredDeadline))
+        .isInstanceOf(RoundScheduleValidationDeadlineExceededException.class);
+  }
 
   @Test
   void acceptsAnIndependentlyConstructedCompleteWitness() {

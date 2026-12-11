@@ -46,10 +46,10 @@ The output is `backend/offline-runner/build/install/framesync-offline/`. It cont
 docker run --rm -v "${PWD}:/workspace" -w /workspace gradle:9.9.3-jdk25-noble gradle --no-daemon :backend:offline-runner:installDist
 ```
 
-Run the distribution directly on a compatible Java 25 host:
+Run the distribution directly on a compatible Java 25 host in competition-budget mode:
 
 ```powershell
-backend/offline-runner/build/install/framesync-offline/bin/framesync-offline.bat --input examples/offline/feasible-eight-team.local.json
+backend/offline-runner/build/install/framesync-offline/bin/framesync-offline.bat --competition --input examples/offline/feasible-eight-team.local.json
 ```
 
 Or run it from a clean Java container with no network, Gradle cache, database, or project services:
@@ -62,7 +62,9 @@ docker run --rm --network none `
   /opt/runner/bin/framesync-offline --input /inputs/feasible-eight-team.local.json
 ```
 
-Pass `--input <file>` or `--input -` to read JSON from standard input; with no arguments the runner also reads standard input. Standard output contains one JSON response, while timing and runtime diagnostics go to standard error. The default end-to-end budget is 60 seconds, with up to 45 seconds for search and a 10-second response reserve. A resolved feasible or infeasible result exits 0; invalid input exits 2 and a runtime failure exits 1. `UNKNOWN` remains unresolved and is never reported as infeasible. See [the feasible sample](examples/offline/feasible-eight-team.local.json) and [the infeasible sample](examples/offline/infeasible-page-five.local.json).
+Pass `--input <file>` or `--input -` to read JSON from standard input. Competition mode has a trusted 60-second default; a caller may lower it with `--competition-budget-millis <1..60000>`. JSON `runBudget` fields can reduce the trusted total/search budget, but cannot extend it or remove the runner's response reserve. The default mode remains local for compatibility; `--local` makes that choice explicit and allows JSON-configured runs up to one hour.
+
+Competition execution is capped at 16 teams, matching the current tested single/double round-robin scale. Standard output contains exactly one JSON response; timing and runtime diagnostics go to standard error. The cooperative end-to-end deadline starts when the Java CLI enters `main` and covers argument/input parsing, native initialization, model construction, search, validation and serialization. Cold JVM process startup is measured separately by the subprocess smoke test. CP-SAT's time limit is cooperative; the test also applies an external process timeout and measures from launch through complete output and process termination. The local target is at most 50 seconds, with the test killing a stuck process after 55 seconds. A future jury adapter is not present or tested; its trusted 60-second deadline must start before fetch and include submission. A resolved feasible or infeasible result exits 0; invalid input exits 2 and a runtime failure exits 1. `UNKNOWN` remains unresolved and is never reported as infeasible. See [the feasible sample](examples/offline/feasible-eight-team.local.json) and [the infeasible sample](examples/offline/infeasible-page-five.local.json).
 
 ## Docker workspace
 

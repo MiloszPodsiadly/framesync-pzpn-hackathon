@@ -27,6 +27,8 @@ import java.util.Optional;
 public final class OfflineRunner {
   private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
   private static final int PROTOCOL_VERSION = 1;
+  private static final int MAX_INPUT_BYTES = 4 * 1024 * 1024;
+  private static final int MAX_COMPETITION_TEAMS = 16;
 
   private OfflineRunner() {}
 
@@ -43,10 +45,37 @@ public final class OfflineRunner {
       java.io.PrintStream standardOutput,
       java.io.PrintStream standardError) {
     long invocationStartedAt = System.nanoTime();
+    long argumentParseStartedAt = System.nanoTime();
+    OfflineRunnerArguments runnerArguments;
+    try {
+      runnerArguments = OfflineRunnerArguments.parse(args);
+    } catch (IllegalArgumentException exception) {
+      return writeInputError(
+          standardOutput,
+          standardError,
+          invocationStartedAt,
+          Duration.ZERO,
+          Duration.ofNanos(Math.max(0, System.nanoTime() - argumentParseStartedAt)),
+          exception.getMessage());
+    }
+    Duration argumentParseDuration =
+        Duration.ofNanos(Math.max(0, System.nanoTime() - argumentParseStartedAt));
+    OfflineRunSettings callerBudgetSettings =
+        runnerArguments.competitionMode()
+            ? OfflineRunSettings.competitionCallerBudget(runnerArguments.callerBudget())
+            : null;
+    RoundScheduleDeadline callerDeadline =
+        callerBudgetSettings == null
+            ? null
+            : new RoundScheduleDeadline(
+                invocationStartedAt,
+                callerBudgetSettings.totalBudget(),
+                callerBudgetSettings.responseReserve());
+
     long readStartedAt = System.nanoTime();
     byte[] input;
     try {
-      input = readInput(args, standardInput);
+      input = readInput(runnerArguments.input(), standardInput);
     } catch (IOException | IllegalArgumentException exception) {
       return writeInputError(
           standardOutput,
@@ -57,6 +86,17 @@ public final class OfflineRunner {
           exception.getMessage());
     }
     Duration inputReadDuration = Duration.ofNanos(Math.max(0, System.nanoTime() - readStartedAt));
+    if (callerDeadline != null && callerDeadline.isExpired()) {
+      return writeDeadlineUnknown(
+          standardOutput,
+          standardError,
+          invocationStartedAt,
+          callerBudgetSettings,
+          argumentParseDuration,
+          inputReadDuration,
+          Duration.ZERO,
+          "End-to-end deadline expired before request parsing");
+    }
 
     long parseStartedAt = System.nanoTime();
     OfflineRequest request;
@@ -74,7 +114,21 @@ public final class OfflineRunner {
     Duration requestParseDuration =
         Duration.ofNanos(Math.max(0, System.nanoTime() - parseStartedAt));
 
-    OfflineRunSettings runSettings = request.runSettings();
+    if (runnerArguments.competitionMode()
+        && request.problem().teamIds().size() > MAX_COMPETITION_TEAMS) {
+      return writeInputError(
+          standardOutput,
+          standardError,
+          invocationStartedAt,
+          inputReadDuration,
+          requestParseDuration,
+          "Competition mode currently supports at most 16 teams");
+    }
+
+    OfflineRunSettings runSettings =
+        runnerArguments.competitionMode()
+            ? request.runSettings().restrictedBy(callerBudgetSettings)
+            : request.runSettings();
     RoundScheduleDeadline deadline =
         new RoundScheduleDeadline(
             invocationStartedAt, runSettings.totalBudget(), runSettings.responseReserve());
@@ -105,6 +159,8 @@ public final class OfflineRunner {
             schedulingResult,
             executionResult.validationReport(),
             runSettings,
+            runnerArguments.competitionMode(),
+            argumentParseDuration,
             inputReadDuration,
             requestParseDuration,
             executionResult.validationDuration());
@@ -132,9 +188,12 @@ public final class OfflineRunner {
               schedulingResult,
               executionResult.validationReport(),
               runSettings,
+              runnerArguments.competitionMode(),
+              argumentParseDuration,
               inputReadDuration,
               requestParseDuration,
               executionResult.validationDuration());
+      long resSerializationStartedAt = System.nanoTime();
       try {
         serialized = OBJECT_MAPPER.writeValueAsString(response);
       } catch (IOException exception) {
@@ -146,6 +205,9 @@ public final class OfflineRunner {
             requestParseDuration,
             exception);
       }
+      serializationDuration =
+          serializationDuration.plus(
+              Duration.ofNanos(Math.max(0, System.nanoTime() - resSerializationStartedAt)));
     }
 
     standardOutput.println(serialized);
@@ -154,6 +216,7 @@ public final class OfflineRunner {
     logTiming(
         standardError,
         schedulingResult,
+        argumentParseDuration,
         inputReadDuration,
         requestParseDuration,
         executionResult.validationDuration(),
@@ -163,17 +226,73 @@ public final class OfflineRunner {
     return 0;
   }
 
-  private static byte[] readInput(String[] args, InputStream standardInput) throws IOException {
-    if (args.length == 0) {
-      return standardInput.readAllBytes();
+  private static byte[] readInput(String input, InputStream standardInput) throws IOException {
+    if (input.equals("-")) {
+      return readBounded(standardInput);
     }
-    if (args.length != 2 || !args[0].equals("--input")) {
-      throw new IllegalArgumentException("Usage: framesync-offline [--input <file|->]");
+    try (InputStream fileInput = Files.newInputStream(Path.of(input))) {
+      return readBounded(fileInput);
     }
-    if (args[1].equals("-")) {
-      return standardInput.readAllBytes();
+  }
+
+  private static byte[] readBounded(InputStream input) throws IOException {
+    byte[] bytes = input.readNBytes(MAX_INPUT_BYTES + 1);
+    if (bytes.length > MAX_INPUT_BYTES) {
+      throw new IllegalArgumentException("Input exceeds the 4 MiB offline runner limit");
     }
-    return Files.readAllBytes(Path.of(args[1]));
+    return bytes;
+  }
+
+  private static int writeDeadlineUnknown(
+      java.io.PrintStream output,
+      java.io.PrintStream error,
+      long invocationStartedAt,
+      OfflineRunSettings settings,
+      Duration argumentParse,
+      Duration inputRead,
+      Duration requestParse,
+      String diagnostic) {
+    RoundSchedulingResult result =
+        new RoundSchedulingResult(
+            SolverStatus.UNKNOWN,
+            RoundSchedulingReason.SEARCH_UNRESOLVED,
+            List.of(),
+            new RoundSolverTiming(Duration.ZERO, Duration.ZERO, Duration.ZERO, Duration.ZERO),
+            List.of(diagnostic));
+    ObjectNode response =
+        toResponse(
+            result,
+            Optional.empty(),
+            settings,
+            true,
+            argumentParse,
+            inputRead,
+            requestParse,
+            Duration.ZERO);
+    long serializationStartedAt = System.nanoTime();
+    String serialized;
+    try {
+      serialized = OBJECT_MAPPER.writeValueAsString(response);
+    } catch (IOException exception) {
+      error.println("framesync-offline: failed to serialize deadline response");
+      return 1;
+    }
+    Duration serialization =
+        Duration.ofNanos(Math.max(0, System.nanoTime() - serializationStartedAt));
+    output.println(serialized);
+    output.flush();
+    Duration total = Duration.ofNanos(Math.max(0, System.nanoTime() - invocationStartedAt));
+    logTiming(
+        error,
+        result,
+        argumentParse,
+        inputRead,
+        requestParse,
+        Duration.ZERO,
+        serialization,
+        total,
+        settings.responseReserve());
+    return 0;
   }
 
   private static int writeInputError(
@@ -251,11 +370,14 @@ public final class OfflineRunner {
       RoundSchedulingResult result,
       Optional<com.framesync.application.validation.RoundScheduleValidationReport> validation,
       OfflineRunSettings settings,
+      boolean competitionMode,
+      Duration argumentParse,
       Duration inputRead,
       Duration requestParse,
       Duration validationDuration) {
     ObjectNode response = OBJECT_MAPPER.createObjectNode();
     response.put("protocolVersion", PROTOCOL_VERSION);
+    response.put("executionMode", competitionMode ? "COMPETITION" : "LOCAL");
     response.put("status", result.status().name());
     response.put("reason", result.reason().name());
     ArrayNode assignments = response.putArray("assignments");
@@ -276,6 +398,7 @@ public final class OfflineRunner {
     ArrayNode diagnostics = response.putArray("diagnostics");
     result.diagnostics().forEach(diagnostics::add);
     ObjectNode timing = response.putObject("timing");
+    timing.put("argumentParseMillis", millis(argumentParse));
     timing.put("inputReadMillis", millis(inputRead));
     timing.put("requestParseMillis", millis(requestParse));
     RoundSolverTiming solverTiming = result.timing();
@@ -309,6 +432,7 @@ public final class OfflineRunner {
   private static void logTiming(
       java.io.PrintStream error,
       RoundSchedulingResult result,
+      Duration argumentParse,
       Duration inputRead,
       Duration requestParse,
       Duration validation,
@@ -323,6 +447,8 @@ public final class OfflineRunner {
             + result.reason()
             + " exit=0 input_read_ms="
             + millis(inputRead)
+            + " argument_parse_ms="
+            + millis(argumentParse)
             + " request_parse_ms="
             + millis(requestParse)
             + " jni_init_ms="

@@ -1,5 +1,6 @@
 package com.framesync.application.validation;
 
+import com.framesync.application.port.out.RoundScheduleDeadline;
 import com.framesync.domain.Ids.TeamId;
 import com.framesync.domain.RoundMatchAssignment;
 import com.framesync.domain.RoundOnlyProblem;
@@ -17,6 +18,14 @@ import java.util.Set;
 public final class RoundScheduleValidator {
   public RoundScheduleValidationReport validate(
       RoundOnlyProblem problem, List<RoundMatchAssignment> assignments) {
+    return validate(problem, assignments, null);
+  }
+
+  public RoundScheduleValidationReport validate(
+      RoundOnlyProblem problem,
+      List<RoundMatchAssignment> assignments,
+      RoundScheduleDeadline deadline) {
+    checkDeadline(deadline);
     List<String> violations = new ArrayList<>();
     Set<TeamId> teams = Set.copyOf(problem.teamIds());
     Set<Integer> rounds = Set.copyOf(problem.roundNumbers());
@@ -35,6 +44,7 @@ public final class RoundScheduleValidator {
     }
 
     for (RoundMatchAssignment assignment : assignments) {
+      checkDeadline(deadline);
       if (assignment == null) {
         violations.add("ASSIGNMENT_NULL: match assignment is null");
         continue;
@@ -73,8 +83,10 @@ public final class RoundScheduleValidator {
     int pairOccurrences = problem.format() == RoundRobinFormat.SINGLE ? 1 : 2;
     int roundCount = problem.roundNumbers().size();
     for (int first = 0; first < problem.teamIds().size(); first++) {
+      checkDeadline(deadline);
       TeamId a = problem.teamIds().get(first);
       for (int second = first + 1; second < problem.teamIds().size(); second++) {
+        checkDeadline(deadline);
         TeamId b = problem.teamIds().get(second);
         Pair pair = Pair.of(a, b);
         if (pairCounts.getOrDefault(pair, 0) != pairOccurrences) {
@@ -94,15 +106,16 @@ public final class RoundScheduleValidator {
         }
         if (problem.firstHalfRoundCount().isPresent()) {
           int boundary = problem.firstHalfRoundCount().getAsInt();
-          long firstHalf =
-              assignments.stream()
-                  .filter(
-                      assignment -> assignment != null && rounds.contains(assignment.roundNumber()))
-                  .filter(
-                      assignment ->
-                          Pair.of(assignment.homeTeamId(), assignment.awayTeamId()).equals(pair))
-                  .filter(assignment -> assignment.roundNumber() <= boundary)
-                  .count();
+          long firstHalf = 0;
+          for (RoundMatchAssignment assignment : assignments) {
+            checkDeadline(deadline);
+            if (assignment != null
+                && rounds.contains(assignment.roundNumber())
+                && Pair.of(assignment.homeTeamId(), assignment.awayTeamId()).equals(pair)
+                && assignment.roundNumber() <= boundary) {
+              firstHalf++;
+            }
+          }
           if (firstHalf != 1 || pairOccurrences - firstHalf != 1) {
             violations.add(
                 "HALF_SEASON: pair must occur once on each side of the configured boundary");
@@ -111,7 +124,9 @@ public final class RoundScheduleValidator {
       }
     }
     for (TeamId team : problem.teamIds()) {
+      checkDeadline(deadline);
       for (int round = 1; round <= roundCount; round++) {
+        checkDeadline(deadline);
         int count = teamRoundCounts.getOrDefault(new TeamRound(team, round), 0);
         if (count != 1) {
           violations.add(
@@ -120,29 +135,34 @@ public final class RoundScheduleValidator {
       }
     }
 
-    validateTelevisionPicks(problem.televisionPicks(), assignments, violations);
+    validateTelevisionPicks(problem.televisionPicks(), assignments, violations, deadline);
     validateHomeConflicts(
-        problem.sameRoundHomeConflicts(), problem.roundNumbers(), homeCounts, violations);
-    validateStreaks(problem, assignments, violations);
+        problem.sameRoundHomeConflicts(), problem.roundNumbers(), homeCounts, violations, deadline);
+    validateStreaks(problem, assignments, violations, deadline);
     return new RoundScheduleValidationReport(violations);
   }
 
   private static void validateTelevisionPicks(
-      List<TelevisionPick> picks, List<RoundMatchAssignment> assignments, List<String> violations) {
+      List<TelevisionPick> picks,
+      List<RoundMatchAssignment> assignments,
+      List<String> violations,
+      RoundScheduleDeadline deadline) {
     for (TelevisionPick pick : picks) {
-      boolean satisfied =
-          assignments.stream()
-              .filter(
-                  assignment ->
-                      assignment != null && assignment.roundNumber() == pick.roundNumber())
-              .anyMatch(
-                  assignment -> {
-                    boolean pairMatches =
-                        Pair.of(assignment.homeTeamId(), assignment.awayTeamId())
-                            .equals(Pair.of(pick.firstTeamId(), pick.secondTeamId()));
-                    return pairMatches
-                        && pick.homeTeamId().map(assignment.homeTeamId()::equals).orElse(true);
-                  });
+      checkDeadline(deadline);
+      boolean satisfied = false;
+      for (RoundMatchAssignment assignment : assignments) {
+        checkDeadline(deadline);
+        if (assignment == null || assignment.roundNumber() != pick.roundNumber()) {
+          continue;
+        }
+        boolean pairMatches =
+            Pair.of(assignment.homeTeamId(), assignment.awayTeamId())
+                .equals(Pair.of(pick.firstTeamId(), pick.secondTeamId()));
+        if (pairMatches && pick.homeTeamId().map(assignment.homeTeamId()::equals).orElse(true)) {
+          satisfied = true;
+          break;
+        }
+      }
       if (!satisfied) {
         violations.add("TELEVISION_PICK: required pair/round/orientation is missing");
       }
@@ -153,9 +173,12 @@ public final class RoundScheduleValidator {
       List<SameRoundHomeConflict> conflicts,
       List<Integer> roundNumbers,
       Map<TeamRound, Integer> homeCounts,
-      List<String> violations) {
+      List<String> violations,
+      RoundScheduleDeadline deadline) {
     for (SameRoundHomeConflict conflict : conflicts) {
+      checkDeadline(deadline);
       for (int round : roundNumbers) {
+        checkDeadline(deadline);
         if (homeCounts.getOrDefault(new TeamRound(conflict.firstTeamId(), round), 0) > 0
             && homeCounts.getOrDefault(new TeamRound(conflict.secondTeamId(), round), 0) > 0) {
           violations.add("SAME_ROUND_HOME_CONFLICT: both protected teams host in round " + round);
@@ -165,13 +188,17 @@ public final class RoundScheduleValidator {
   }
 
   private static void validateStreaks(
-      RoundOnlyProblem problem, List<RoundMatchAssignment> assignments, List<String> violations) {
+      RoundOnlyProblem problem,
+      List<RoundMatchAssignment> assignments,
+      List<String> violations,
+      RoundScheduleDeadline deadline) {
     int windowLength = problem.maximumHomeAwayStreak() + 1;
     if (windowLength > problem.roundNumbers().size()) {
       return;
     }
     Map<TeamRound, Boolean> homeByTeamRound = new HashMap<>();
     for (RoundMatchAssignment assignment : assignments) {
+      checkDeadline(deadline);
       if (assignment != null && problem.roundNumbers().contains(assignment.roundNumber())) {
         homeByTeamRound.put(new TeamRound(assignment.homeTeamId(), assignment.roundNumber()), true);
         homeByTeamRound.putIfAbsent(
@@ -180,10 +207,13 @@ public final class RoundScheduleValidator {
     }
     List<Integer> orderedRounds = problem.roundNumbers().stream().sorted().toList();
     for (TeamId team : problem.teamIds()) {
+      checkDeadline(deadline);
       for (int start = 0; start + windowLength <= orderedRounds.size(); start++) {
+        checkDeadline(deadline);
         int homeCount = 0;
         boolean completeWindow = true;
         for (int offset = 0; offset < windowLength; offset++) {
+          checkDeadline(deadline);
           Boolean home =
               homeByTeamRound.get(new TeamRound(team, orderedRounds.get(start + offset)));
           if (home == null) {
@@ -202,6 +232,12 @@ public final class RoundScheduleValidator {
                   + problem.maximumHomeAwayStreak());
         }
       }
+    }
+  }
+
+  private static void checkDeadline(RoundScheduleDeadline deadline) {
+    if (deadline != null && deadline.isExpired()) {
+      throw new RoundScheduleValidationDeadlineExceededException();
     }
   }
 
