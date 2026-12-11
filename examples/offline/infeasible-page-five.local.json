@@ -1,0 +1,28 @@
+{
+  "protocolVersion": 1,
+  "format": "SINGLE",
+  "teams": [
+    "sample-team-1",
+    "sample-team-2",
+    "sample-team-3",
+    "sample-team-4",
+    "sample-team-5",
+    "sample-team-6",
+    "sample-team-7",
+    "sample-team-8"
+  ],
+  "rounds": [1, 2, 3, 4, 5, 6, 7],
+  "televisionPicks": [
+    { "firstTeamId": "sample-team-1", "secondTeamId": "sample-team-2", "roundNumber": 1 },
+    { "firstTeamId": "sample-team-3", "secondTeamId": "sample-team-4", "roundNumber": 1 },
+    { "firstTeamId": "sample-team-5", "secondTeamId": "sample-team-6", "roundNumber": 1 },
+    { "firstTeamId": "sample-team-7", "secondTeamId": "sample-team-8", "roundNumber": 5 }
+  ],
+  "sameRoundHomeConflicts": [],
+  "maximumHomeAwayStreak": 3,
+  "runBudget": {
+    "totalBudgetMillis": 60000,
+    "maxSearchMillis": 45000,
+    "responseReserveMillis": 10000
+  }
+}

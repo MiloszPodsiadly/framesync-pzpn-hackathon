@@ -93,12 +93,22 @@ val architectureRules = mapOf(
         "jakarta.persistence",
         "com.framesync.bootstrap.api",
     ),
+    ":backend:offline-runner" to setOf(
+        "org.springframework",
+        "org.flywaydb",
+        "org.postgresql",
+        "java.sql",
+        "javax.sql",
+        "jakarta.persistence",
+        "com.framesync.bootstrap.api",
+    ),
 )
 
 val forbiddenArtifactGroups = mapOf(
     ":backend:domain" to setOf("org.springframework", "org.flywaydb", "org.postgresql", "com.google.ortools"),
     ":backend:application" to setOf("org.springframework", "org.flywaydb", "org.postgresql", "com.google.ortools"),
     ":backend:scheduling-engine" to setOf("org.springframework", "org.flywaydb", "org.postgresql"),
+    ":backend:offline-runner" to setOf("org.springframework", "org.flywaydb", "org.postgresql"),
 )
 
 val architectureSourceFiles = architectureRules.keys.flatMap { path ->

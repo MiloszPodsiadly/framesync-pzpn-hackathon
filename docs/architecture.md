@@ -14,12 +14,15 @@ backend/application            -> domain
 backend/scheduling-engine      -> domain + application solver port; no Spring or JDBC
 backend/infrastructure         -> domain + application repository ports; JDBC/Flyway adapters
 backend/bootstrap              -> remaining backend modules; Spring MVC, configuration, HTTP DTOs
+backend/offline-runner         -> application + scheduling-engine; internal JSON CLI, no Spring/JDBC
 frontend                       React + TypeScript strict; typed REST client, no scheduling truth in UI
 ```
 
 The validator recomputes schedule invariants from the planning problem and assignments; it does not depend on solver status, candidate generation, or the CP-SAT model. SQL rows and HTTP DTOs are separate from domain types. The scheduling engine accepts the immutable application solver port input and returns typed status, assignments, candidate count, measured CP-SAT duration, and diagnostics. Round hints from the circle-method generator are solver hints only; CP-SAT may assign fixtures to other rounds.
 
 `application.port.in.GenerateSchedule` is the synchronous entry port. Its use case reads the repeatable-read planning snapshot, releases that database transaction before calling the solver, independently validates the complete result, then asks the schedule repository to persist it. The repository transaction covers the schedule header and all assignments. Schedule history is append-only for successful runs; a database identity order selects the latest schedule deterministically. One JVM-wide guard permits one active generation per backend instance, and requests can add at most 32 venue-unavailability intervals. The solver's configured duration remains bounded at ten seconds for the demo.
+
+`RoundOnlyProblem` is a separate immutable domain input for competitions planned only by round. It has no venue, kickoff, club, or persistence requirements. `RoundScheduleSolver` is the shared application port implemented by the CP-SAT engine; the standalone CLI and any application adapter use `SolveRoundOnlyScheduleUseCase`, which independently validates every successful result before returning it. The CLI's Jackson parser and output adapter live in `backend/offline-runner`, outside the domain. Its Gradle Application distribution packages runtime JARs, including OR-Tools native artifacts, without merging JNI libraries.
 
 ## Version baseline checked against official sources
 
@@ -54,9 +57,12 @@ domain <- application <- scheduling-engine
    +----------+---------- infrastructure
                          ^
                     bootstrap
+offline-runner -> application + scheduling-engine
 ```
 
 `domain` stays framework-free. `application` owns inbound/outbound use case and repository/solver ports. `scheduling-engine` implements the solver port and accepts immutable planning input. `infrastructure` implements repository ports using Spring JDBC and Flyway. `bootstrap` wires adapters and exposes versioned REST endpoints.
+
+The offline runner is an independent adapter over `application` and `scheduling-engine`; it does not depend on Spring Boot, bootstrap, infrastructure, PostgreSQL, or Compose. Its versioned JSON is an internal local protocol, not an official PZPN or jury contract.
 
 ## PostgreSQL compatibility note
 

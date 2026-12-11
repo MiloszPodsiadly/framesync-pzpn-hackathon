@@ -1,6 +1,6 @@
 # FrameSync
 
-Football Scheduling & Optimization Platform. FS-001 includes a Java 25 backend, PostgreSQL 19 with fictional demo data, OR-Tools CP-SAT scheduling, independent validation, transactional schedule history, a versioned REST API, and a React operational frontend. Local runtime, native solver, API, database persistence, and desktop/mobile browser checks passed. The GitHub Actions workflow is defined and locally syntax-checked; remote results are reported by the branch's GitHub Actions run. Scope is in [docs/branch-scope.md](docs/branch-scope.md); module boundaries are in [docs/architecture.md](docs/architecture.md).
+Football Scheduling & Optimization Platform. FS-001 includes a Java 25 backend, PostgreSQL 19 with fictional demo data, OR-Tools CP-SAT scheduling, independent validation, transactional schedule history, a versioned REST API, and a React operational frontend. Local runtime, native solver, API, database persistence, and desktop/mobile browser checks passed. Scope is in [docs/branch-scope.md](docs/branch-scope.md); module boundaries are in [docs/architecture.md](docs/architecture.md).
 
 ## Competition workspace API
 
@@ -29,6 +29,40 @@ Example generation request:
 ```
 
 A successful solve returns `201 Created`, a `Location` header, `scheduleCreated: true`, the schedule ID, solver metrics, and an independent validation report. A resolved no-solution result returns `200 OK`, for example `{"scheduleCreated":false,"scheduleId":null,"status":"INFEASIBLE","candidateCount":0,"solverDurationMillis":4,"fixtureCount":0,"validationReport":null,"diagnostics":["A fixture has no candidate kickoff slot."]}`. `UNKNOWN` uses the same no-schedule response shape with `status: "UNKNOWN"`; it remains distinct from `INFEASIBLE`. Invalid input, missing IDs, concurrent generation, and unprocessable planning windows use Problem Details responses. These examples describe the fictional local demo and do not claim league data, PZPN integration, or compliance.
+
+## Standalone offline round-only runner
+
+`backend:offline-runner` builds a local JSON command-line tool for round-only schedules. It calls the same CP-SAT solver and independent validator as the application. This versioned JSON protocol is internal and local; it is not an official jury contract or a PZPN integration. The examples under `examples/offline/` use synthetic team IDs and are not league data.
+
+Build the self-contained runtime distribution with Java 25 and Gradle 9.9.3:
+
+```powershell
+.\gradlew.bat --no-daemon :backend:offline-runner:installDist
+```
+
+The output is `backend/offline-runner/build/install/framesync-offline/`. It contains the launcher and runtime JARs, including OR-Tools native artifacts. To build inside Docker without installing Java or Gradle on the host:
+
+```powershell
+docker run --rm -v "${PWD}:/workspace" -w /workspace gradle:9.9.3-jdk25-noble gradle --no-daemon :backend:offline-runner:installDist
+```
+
+Run the distribution directly on a compatible Java 25 host:
+
+```powershell
+backend/offline-runner/build/install/framesync-offline/bin/framesync-offline.bat --input examples/offline/feasible-eight-team.local.json
+```
+
+Or run it from a clean Java container with no network, Gradle cache, database, or project services:
+
+```powershell
+docker run --rm --network none `
+  -v "${PWD}/backend/offline-runner/build/install/framesync-offline:/opt/runner:ro" `
+  -v "${PWD}/examples/offline:/inputs:ro" `
+  -w /tmp eclipse-temurin:25.0.5.1_2-jdk-noble `
+  /opt/runner/bin/framesync-offline --input /inputs/feasible-eight-team.local.json
+```
+
+Pass `--input <file>` or `--input -` to read JSON from standard input; with no arguments the runner also reads standard input. Standard output contains one JSON response, while timing and runtime diagnostics go to standard error. The default end-to-end budget is 60 seconds, with up to 45 seconds for search and a 10-second response reserve. A resolved feasible or infeasible result exits 0; invalid input exits 2 and a runtime failure exits 1. `UNKNOWN` remains unresolved and is never reported as infeasible. See [the feasible sample](examples/offline/feasible-eight-team.local.json) and [the infeasible sample](examples/offline/infeasible-page-five.local.json).
 
 ## Docker workspace
 
@@ -120,7 +154,3 @@ docker compose -p "$FRAMESYNC_COMPOSE_PROJECT" down
 ```
 
 The browser suite uses Chromium at 1440 px and 390 px, talks to the real API, and writes an HTML report plus screenshots/traces on failure. The wrapper prints the test exit code and saves project-scoped Compose logs under `.tools` if the browser run fails. The final `down` stops only the isolated test project and preserves its test volume.
-
-## CI
-
-The single workflow at `.github/workflows/backend-validation.yml` runs backend formatting, architecture and JUnit/Testcontainers checks; frontend frozen install, lint, typecheck, unit tests, build and dependency audit; and a Linux Compose build with native solver, API/persistence and real desktop/mobile Playwright checks. It uploads JUnit and browser reports plus failure logs for seven days. The local workflow syntax check passed; remote run results are reported by GitHub Actions for each branch push.

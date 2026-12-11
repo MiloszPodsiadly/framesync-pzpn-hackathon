@@ -21,4 +21,5 @@ include(
     "backend:scheduling-engine",
     "backend:infrastructure",
     "backend:bootstrap",
+    "backend:offline-runner",
 )
