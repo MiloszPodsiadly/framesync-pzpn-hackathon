@@ -19,6 +19,7 @@ import com.framesync.domain.TelevisionPick;
 import com.framesync.scheduling.CpSatRoundScheduleSolver;
 import com.framesync.scheduling.SolverOptions;
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -42,7 +43,7 @@ public final class OfficialOfflineRunner {
   private static final int MAX_INPUT_BYTES = 4 * 1024 * 1024;
   private static final int MAX_OUTPUT_BYTES = 256 * 1024;
   private static final int CURRENT_TEAM_CAPACITY = 25;
-  private static final Duration RESPONSE_RESERVE = Duration.ofMillis(750);
+  private static final int MAX_BUDGET_MILLIS = 58_000;
 
   private OfficialOfflineRunner() {}
 
@@ -65,7 +66,10 @@ public final class OfficialOfflineRunner {
       return 2;
     }
     try (ResultFile result = ResultFile.reserve(arguments.output(), invocationStartedAt, error)) {
-      return solve(arguments.input(), result, invocationStartedAt, error);
+      long jvmStartedAt =
+          System.nanoTime()
+              - Duration.ofMillis(ManagementFactory.getRuntimeMXBean().getUptime()).toNanos();
+      return solve(arguments, result, jvmStartedAt, error);
     } catch (FileAlreadyExistsException exception) {
       error.println(
           "framesync-offline: output path already exists; choose a fresh path for this solve");
@@ -77,10 +81,10 @@ public final class OfficialOfflineRunner {
   }
 
   private static int solve(
-      Path inputPath, ResultFile output, long invocationStartedAt, java.io.PrintStream error) {
+      Arguments arguments, ResultFile output, long jvmStartedAt, java.io.PrintStream error) {
     OfficialCompetitionRequest request;
     try {
-      byte[] input = readBounded(inputPath);
+      byte[] input = readBounded(arguments.input());
       request = new OfficialRequestParser().parse(input);
     } catch (IOException | RuntimeException exception) {
       return output.write(invalidInput("input could not be read or parsed"));
@@ -97,10 +101,13 @@ public final class OfficialOfflineRunner {
     if (unsupported != null) {
       return output.write(unknownResult(unsupported));
     }
-    boolean smallLeague = request.teams().size() <= 8;
-    RoundScheduleDeadline deadline =
-        new RoundScheduleDeadline(
-            invocationStartedAt, Duration.ofSeconds(smallLeague ? 8 : 58), RESPONSE_RESERVE);
+    int budgetMillis =
+        Math.min(arguments.budgetMillis(), request.teams().size() <= 8 ? 8_000 : MAX_BUDGET_MILLIS);
+    Duration totalBudget = Duration.ofMillis(budgetMillis);
+    Duration reserve = Duration.ofMillis(Math.min(750, budgetMillis / 8));
+    RoundScheduleDeadline deadline = new RoundScheduleDeadline(jvmStartedAt, totalBudget, reserve);
+    error.println(
+        "framesync-offline budget_ms=" + budgetMillis + " reserve_ms=" + reserve.toMillis());
     if (deadline.isExpired()) {
       return output.write(
           unknownResult("End-to-end deadline expired during input reading and parsing"));
@@ -118,8 +125,7 @@ public final class OfficialOfflineRunner {
       int workers =
           Math.clamp(
               Integer.getInteger("framesync.solver.workers", quality.active() ? 2 : 1), 1, 2);
-      SolverOptions options =
-          new SolverOptions(Duration.ofSeconds(smallLeague ? 7 : 53), workers, 2027);
+      SolverOptions options = new SolverOptions(totalBudget, workers, 2027);
       CpSatRoundScheduleSolver solver = new CpSatRoundScheduleSolver(options);
       RoundScheduleValidator validator = new RoundScheduleValidator();
       var execution =
@@ -137,8 +143,10 @@ public final class OfficialOfflineRunner {
                   output.write(feasibleResult(matches, mapping.externalNames(), breaks));
                 }
               },
-              () -> output.write(infeasibleResult(Optional.empty())));
+              () -> output.write(infeasibleResult(Optional.empty())),
+              message -> error.println("framesync-offline " + message));
       RoundSchedulingResult result = execution.schedule();
+      error.println("framesync-offline timing " + result.timing());
       if (execution.objectiveBound() != null) {
         error.println("framesync-offline objective_bound=" + execution.objectiveBound());
       }
@@ -391,35 +399,48 @@ public final class OfficialOfflineRunner {
     return Math.max(0, System.nanoTime() - startedAt) / 1_000_000.0;
   }
 
-  private record Arguments(Path input, Path output) {
+  private record Arguments(Path input, Path output, int budgetMillis) {
+    private static final String USAGE =
+        "Usage: framesync-offline --input <file> --output <file> [--budget-millis <1..58000>]";
+
     private static Arguments parse(String[] args) {
       Path input = null;
       Path output = null;
+      Integer budget = null;
       for (int index = 0; index < args.length; index++) {
         switch (args[index]) {
           case "--input" -> {
             if (input != null || ++index >= args.length) {
-              throw new IllegalArgumentException(
-                  "Usage: framesync-offline --input <file> --output <file>");
+              throw new IllegalArgumentException(USAGE);
             }
             input = Path.of(args[index]);
           }
           case "--output" -> {
             if (output != null || ++index >= args.length) {
-              throw new IllegalArgumentException(
-                  "Usage: framesync-offline --input <file> --output <file>");
+              throw new IllegalArgumentException(USAGE);
             }
             output = Path.of(args[index]);
           }
-          default ->
-              throw new IllegalArgumentException(
-                  "Usage: framesync-offline --input <file> --output <file>");
+          case "--budget-millis" -> {
+            if (budget != null || ++index >= args.length) {
+              throw new IllegalArgumentException(USAGE);
+            }
+            try {
+              budget = Integer.parseInt(args[index]);
+            } catch (NumberFormatException exception) {
+              throw new IllegalArgumentException(USAGE);
+            }
+            if (budget < 1 || budget > MAX_BUDGET_MILLIS) {
+              throw new IllegalArgumentException(USAGE);
+            }
+          }
+          default -> throw new IllegalArgumentException(USAGE);
         }
       }
       if (input == null || output == null) {
         throw new IllegalArgumentException("Both --input and --output are required");
       }
-      return new Arguments(input, output);
+      return new Arguments(input, output, budget == null ? MAX_BUDGET_MILLIS : budget);
     }
   }
 

@@ -292,6 +292,7 @@ final class RoundModel {
       selected.add(variable.getIndex());
     }
     for (BoolVar[][] round : matches) {
+      checkDeadline.run();
       for (BoolVar[] opponents : round) {
         for (BoolVar variable : opponents) {
           if (variable != null) {
@@ -302,15 +303,7 @@ final class RoundModel {
     }
   }
 
-  void fixVenuePatterns(Set<TeamId> fixedTeams, List<RoundMatchAssignment> schedule) {
-    for (RoundMatchAssignment game : schedule) {
-      int round = game.roundNumber() - 1;
-      if (fixedTeams.contains(game.homeTeamId())) {
-        model.addEquality(homes[round][index.get(game.homeTeamId())], 1);
-      }
-      if (fixedTeams.contains(game.awayTeamId())) {
-        model.addEquality(aways[round][index.get(game.awayTeamId())], 1);
-      }
-    }
+  void checkDeadline() {
+    checkDeadline.run();
   }
 }

@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import uuid
+from fractions import Fraction
 from pathlib import Path
 from pathlib import PurePosixPath
 from typing import Any
@@ -68,6 +69,7 @@ def runner_command(launcher: Path, input_path: Path, output_path: Path) -> list[
 
 def docker_command(
     image: str, input_path: Path, output_path: Path, *, measure_peak: bool = False,
+    workers: int | None = None, budget_millis: int | None = None,
 ) -> tuple[list[str], str]:
     name = "framesync-check-" + uuid.uuid4().hex[:16]
     if input_path.name != "data.json":
@@ -81,6 +83,10 @@ def docker_command(
         "--mount", f"type=bind,source={output_path.parent},target=/result",
     ]
     arguments = ["--input", "/task/data.json", "--output", f"/result/{output_path.name}"]
+    if workers is not None:
+        command.extend(["--env", f"JAVA_TOOL_OPTIONS=-Dframesync.solver.workers={workers}"])
+    if budget_millis is not None:
+        arguments.extend(["--budget-millis", str(budget_millis)])
     if measure_peak:
         inspect = subprocess.run(
             ["docker", "image", "inspect", "--format", "{{json .Config.Entrypoint}}", image],
@@ -323,6 +329,7 @@ def peak_bytes(stderr: bytes) -> int | None:
 
 def public_preview(results: list[dict[str, Any]]) -> dict[str, Any]:
     by_condition: dict[str, Any] = {}
+    total = Fraction()
     for code, points in ACTIVE_POINTS.items():
         cases = [result for result in results if code in result["scored"]]
         if not cases:
@@ -332,31 +339,35 @@ def public_preview(results: list[dict[str, Any]]) -> dict[str, Any]:
             (-1 if result["false_infeasible"] else 0)
             for result in cases
         ]
-        earned = points * max(0, sum(score or 0 for score in scores) / len(scores))
-        by_condition[code] = {"cases": len(cases), "points": round(earned, 4), "max": points}
+        earned = points * max(Fraction(), sum(Fraction(str(score or 0)) for score in scores) / len(scores))
+        total += earned
+        by_condition[code] = {"cases": len(cases), "points": round(float(earned), 4), "max": points}
     base = [result for result in results if result["test"].startswith("base_")]
     passed = [result for result in base if result["passed"]]
     multiplier = (
         1 if len(passed) == 5 else
-        0.5 if len(passed) == 4 and sum(r["status"] == "INFEASIBLE_PROVEN" for r in passed) == 2
+        Fraction(1, 2) if len(passed) == 4 and sum(r["status"] == "INFEASIBLE_PROVEN" for r in passed) == 2
         else 0
     )
+    exact = multiplier * total
     return {
-        "local_public_preview": round(multiplier * sum(c["points"] for c in by_condition.values()), 4),
+        "local_public_preview": round(float(exact), 4),
+        "local_public_score_exact": str(exact),
+        "maximum_reached": exact == sum(ACTIVE_POINTS.values()),
         "max": sum(ACTIVE_POINTS.values()),
-        "base_multiplier": multiplier,
+        "base_multiplier": float(multiplier),
         "by_condition": by_condition,
     }
 
 
-def relabel_probe(source: Path, destination: Path) -> None:
+def relabel_probe(source: Path, destination: Path, seed: int = 20261211) -> None:
     instance = json.loads(source.read_text(encoding="utf-8"))
     original_teams = list(instance["teams"])
     renamed = {
         original: f"TeamMi probe {index:02d} / Żółć"
         for index, original in enumerate(original_teams, start=1)
     }
-    randomizer = random.Random(20261211)
+    randomizer = random.Random(seed)
 
     def replace(value: Any) -> Any:
         if isinstance(value, dict):
@@ -378,7 +389,7 @@ def relabel_probe(source: Path, destination: Path) -> None:
         return value
 
     transformed = replace(instance)
-    transformed["teams"] = [renamed[team] for team in reversed(original_teams)]
+    transformed["teams"] = randomizer.sample(list(renamed.values()), len(renamed))
     destination.write_text(
         json.dumps(transformed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -396,6 +407,8 @@ def run_case(
     image: str | None,
     measure_peak: bool,
     stop_after_result: bool,
+    workers: int | None = None,
+    budget_millis: int | None = None,
 ) -> dict[str, Any]:
     if image:
         CONTAINER_SCRATCH.mkdir(parents=True, exist_ok=True)
@@ -409,10 +422,15 @@ def run_case(
             shutil.copyfile(input_path, staged_input)
             output_path = scratch / "output" / "result.json"
             output_path.parent.mkdir()
-            command, name = docker_command(image, staged_input, output_path, measure_peak=measure_peak)
+            command, name = docker_command(
+                image, staged_input, output_path, measure_peak=measure_peak,
+                workers=workers, budget_millis=budget_millis,
+            )
         else:
             output_path = scratch / "result.json"
             command = runner_command(launcher, input_path, output_path)
+            if budget_millis is not None:
+                command.extend(["--budget-millis", str(budget_millis)])
         solver = run_solver(
             command,
             timeout_seconds,
@@ -444,6 +462,11 @@ def run_case(
     ) and not solver["stdout"] and output_size is not None and output_size <= MAX_OUTPUT_BYTES
     target_ok = solver["wall_ms"] < target_seconds * 1000
     objective_bound = re.search(rb"(?m)^framesync-offline objective_bound=([-0-9.eE+]+)", solver["stderr"])
+    publications = re.findall(rb"(?m)^framesync-offline status=\S+ elapsed_ms=([0-9.]+)", solver["stderr"])
+    phases = [
+        line.decode("ascii")
+        for line in re.findall(rb"(?m)^framesync-offline ((?:phase=|timing ).*)$", solver["stderr"])
+    ]
     return {
         "test": test_name,
         "verdict": verdict,
@@ -455,6 +478,8 @@ def run_case(
             round(solver["first_result_ms"], 3) if solver["first_result_ms"] is not None else None
         ),
         "elapsed_seconds": report.get("elapsed_seconds"),
+        "last_atomic_result_java_ms": float(publications[-1]) if publications else None,
+        "search_phases": phases,
         "breaks": report.get("breaks"),
         "condition_scores": score_summary(report),
         "false_infeasible": report.get("false_infeasible", False),
@@ -479,6 +504,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--launcher", type=Path, default=DEFAULT_LAUNCHER)
     parser.add_argument("--image", help="run the final Docker image in an isolated container per case")
     parser.add_argument("--measure-peak", action="store_true", help="read the final image cgroup peak")
+    parser.add_argument("--workers", type=int, choices=(1, 2), help="CP-SAT workers for Docker benchmarks")
+    parser.add_argument("--budget-millis", type=int, help="trusted JVM budget for the file protocol")
     parser.add_argument("--stop-after-result", action="store_true", help="force stop after an atomic result appears")
     parser.add_argument("--test", help="run one exact public test name from the selected suite")
     parser.add_argument("--report", type=Path, help="write the public verification report to a fresh path")
@@ -488,6 +515,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--large-timeout-seconds", type=float)
     parser.add_argument("--large-target-seconds", type=float)
     parser.add_argument("--relabel-probe", action="store_true")
+    parser.add_argument("--relabel-selected", type=int, default=0, metavar="N",
+                        help="also verify N relabeled and shuffled copies of every selected case")
     parser.add_argument(
         "--solver-cwd",
         type=Path,
@@ -503,10 +532,14 @@ def main(argv: list[str] | None = None) -> int:
         cases = [case for case in cases if case[0] == args.test]
         if not cases:
             parser.error("--test is not in the selected suite")
-    if args.measure_peak and not args.image:
-        parser.error("--measure-peak requires --image")
+    if (args.measure_peak or args.workers) and not args.image:
+        parser.error("--measure-peak and --workers require --image")
+    if args.budget_millis is not None and not 1 <= args.budget_millis <= 58000:
+        parser.error("--budget-millis must be between 1 and 58000")
+    if not 0 <= args.relabel_selected <= 10:
+        parser.error("--relabel-selected must be between 0 and 10")
     results = []
-    probe_result = None
+    probes = []
 
     for test_name, input_path, expected_path in cases:
         input_data = json.loads(input_path.read_text(encoding="utf-8"))
@@ -525,12 +558,26 @@ def main(argv: list[str] | None = None) -> int:
             args.image,
             args.measure_peak,
             args.stop_after_result,
+            args.workers,
+            args.budget_millis,
         )
         result["scored"] = input_data.get("scored", [])
         results.append(result)
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         if result["validator_error"]:
             print(test_name + " validator_error=" + result["validator_error"], file=sys.stderr)
+        for variant in range(args.relabel_selected):
+            with tempfile.TemporaryDirectory(prefix="framesync-relabel-") as directory:
+                transformed = Path(directory) / "renamed and shuffled.json"
+                relabel_probe(input_path, transformed, seed=20261211 + variant)
+                probe = run_case(
+                    f"{test_name}_relabel_{variant + 1}", package_root, launcher, transformed,
+                    expected_path, timeout, target, working_directory, args.image, args.measure_peak,
+                    args.stop_after_result,
+                    args.workers, args.budget_millis,
+                )
+            probes.append(probe)
+            print(json.dumps(probe, ensure_ascii=False, sort_keys=True))
 
     if args.relabel_probe:
         base_case = next(
@@ -553,25 +600,25 @@ def main(argv: list[str] | None = None) -> int:
                 args.image,
                 args.measure_peak,
                 args.stop_after_result,
+                args.workers,
+                args.budget_millis,
             )
-        probe_result = probe
-        results.append(probe)
+        probes.append(probe)
         print(json.dumps(probe, ensure_ascii=False, sort_keys=True))
         if probe["validator_error"]:
             print(probe["test"] + " validator_error=" + probe["validator_error"], file=sys.stderr)
 
-    base_results = [result for result in results if result["test"] != "base_01_relabel_probe"]
+    base_results = results.copy()
+    results.extend(probes)
     passed_count = sum(1 for result in base_results if result["passed"])
     fastest = min(result["wall_ms"] for result in results)
     slowest = max(result["wall_ms"] for result in results)
-    all_passed = passed_count == len(base_results) and (
-        probe_result is None or probe_result["passed"]
-    )
+    all_passed = passed_count == len(base_results) and all(probe["passed"] for probe in probes)
     summary = {
         "suite": args.suite,
         "passed": passed_count,
         "total": len(base_results),
-        "relabel_probe": probe_result["passed"] if probe_result is not None else None,
+        "relabel_probe": all(probe["passed"] for probe in probes) if probes else None,
         "fastest_wall_ms": fastest,
         "slowest_wall_ms": slowest,
         "target_seconds": args.target_seconds,

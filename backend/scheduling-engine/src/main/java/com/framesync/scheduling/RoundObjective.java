@@ -37,6 +37,7 @@ final class RoundObjective {
     }
 
     for (int team = 0; team < teams; team++) {
+      roundModel.checkDeadline();
       var teamBreaks = LinearExpr.newBuilder();
       for (int r = 1; r < rounds; r++) {
         BoolVar h0 = homes[r - 1][team];

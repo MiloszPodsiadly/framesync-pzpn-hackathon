@@ -14,6 +14,23 @@ class OfficialOfflineRunnerTest {
   @TempDir Path temporaryDirectory;
 
   @Test
+  void exhaustedTrustedBudgetReturnsUnknownWithoutStartingTheNativeSolver() throws Exception {
+    Path input = temporaryDirectory.resolve("input.json");
+    Path output = temporaryDirectory.resolve("result.json");
+    Files.writeString(input, "{\"teams\":[\"A\",\"B\"]}", StandardCharsets.UTF_8);
+    ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
+    int exitCode =
+        OfficialOfflineRunner.run(
+            new String[] {
+              "--input", input.toString(), "--output", output.toString(), "--budget-millis", "1"
+            },
+            new PrintStream(diagnostics, true, StandardCharsets.UTF_8));
+    assertThat(exitCode).isZero();
+    assertThat(Files.readString(output, StandardCharsets.UTF_8)).contains("\"status\":\"UNKNOWN\"");
+    assertThat(diagnostics.toString(StandardCharsets.UTF_8)).contains("budget_ms=1");
+  }
+
+  @Test
   void leavesAnExistingIncumbentUntouchedAndRequiresFreshOutputPath() throws Exception {
     Path input = temporaryDirectory.resolve("input.json");
     Path output = temporaryDirectory.resolve("result.json");

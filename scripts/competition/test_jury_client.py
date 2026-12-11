@@ -214,6 +214,26 @@ class JuryClientTests(unittest.TestCase):
         self.assertTrue(result["timed_out"])
         self.assertIsNone(result["first_atomic_result_seconds"])
 
+    def test_child_budget_is_shorter_than_its_watchdog(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="jury-budget-") as directory:
+            root = Path(directory)
+            script = root / "solver stub.py"
+            script.write_text(
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "args = dict(zip(sys.argv[1::2], sys.argv[2::2]))\n"
+                "Path(args['--output']).write_text(json.dumps({"
+                "'status': 'FEASIBLE', 'budget': int(args['--budget-millis'])}))\n",
+                encoding="utf-8",
+            )
+            result_path = root / "result.json"
+            result = run_solver_process(script, root / "input.json", result_path, timeout_seconds=2.0)
+            self.assertEqual(result["exit_code"], 0)
+            self.assertFalse(result["timed_out"])
+            budget = json.loads(result_path.read_text(encoding="utf-8"))["budget"]
+            self.assertGreater(budget, 0)
+            self.assertLessEqual(budget, 1800)
+
     def test_feasible_result_is_checked_by_official_validator_without_expected_data(self) -> None:
         with tempfile.TemporaryDirectory(prefix="jury-local-validation-") as temporary_directory:
             input_path = Path(temporary_directory) / "data.json"

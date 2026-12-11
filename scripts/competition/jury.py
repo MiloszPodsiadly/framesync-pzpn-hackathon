@@ -362,8 +362,9 @@ def output_status(path: Path) -> str | None:
     return status if isinstance(status, str) else None
 
 
-def solver_command(launcher: Path, input_path: Path, output_path: Path) -> list[str]:
+def solver_command(launcher: Path, input_path: Path, output_path: Path, budget_millis: int) -> list[str]:
     arguments = ["--input", str(input_path), "--output", str(output_path)]
+    arguments.extend(["--budget-millis", str(budget_millis)])
     if launcher.suffix.lower() == ".py":
         return [sys.executable, str(launcher), *arguments]
     if os.name == "nt" and launcher.suffix.lower() in {".cmd", ".bat"}:
@@ -391,9 +392,11 @@ def run_solver_process(
         options["start_new_session"] = True
     environment = os.environ.copy()
     environment.pop("PZPN_API_KEY", None)
+    # The file protocol also charges JVM uptime. Leave a margin for the launcher and watchdog.
+    budget_millis = max(1, int((deadline - time.monotonic()) * 1_000) - 200)
     try:
         process = subprocess.Popen(
-            command_override or solver_command(launcher, input_path, output_path),
+            command_override or solver_command(launcher, input_path, output_path, budget_millis),
             cwd=REPOSITORY_ROOT,
             env=environment,
             stdout=subprocess.PIPE,
