@@ -3,6 +3,7 @@ package com.framesync.scheduling;
 import com.framesync.application.port.out.RoundScheduleDeadline;
 import com.framesync.application.port.out.RoundScheduleSolver;
 import com.framesync.application.validation.RoundQualityEvaluator;
+import com.framesync.application.validation.RoundRepairEvaluator;
 import com.framesync.application.validation.RoundScheduleValidator;
 import com.framesync.domain.RoundMatchAssignment;
 import com.framesync.domain.RoundOnlyProblem;
@@ -19,6 +20,7 @@ import com.google.ortools.sat.CpSolverStatus;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /** Complete CP-SAT formulation for round-only single and double round-robin problems. */
@@ -92,6 +94,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     Incumbent best = new Incumbent(problem, quality, onIncumbent, searchTrace);
     boolean largeBreakOptimization =
         quality.minimizeBreaks()
+            && !quality.minimizeChanges()
             && !quality.avoidBoundaryBreaks()
             && quality.teamBreakLimit().isEmpty()
             && !quality.balanceLegHalves()
@@ -113,6 +116,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
                   false);
           if (quality.active()) {
             RoundObjective.add(orientation, problem, quality);
+            orientation.hint(hintFor(problem, best));
           }
           Duration candidateBudget =
               deadline.searchBudget(
@@ -143,6 +147,10 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
                     List.of("CP-SAT oriented a complete circle schedule")));
           }
         }
+      }
+      if (quality.minimizeChanges()) {
+        orientationSearch =
+            orientationSearch.plus(searchRepairNeighborhoods(problem, deadline, best));
       }
       if (largeBreakOptimization) {
         if (best.matches.isEmpty()) {
@@ -234,7 +242,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
               explainConflict);
       if (quality.active()) {
         RoundObjective.add(model, problem, quality);
-        model.hint(best.matches);
+        model.hint(hintFor(problem, best));
       }
       ensureDeadline(deadline, "after model construction");
     } catch (DeadlineExpiredDuringModelBuild exception) {
@@ -295,7 +303,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         bound = (double) best.score.breaks();
       } else if (!finalBudget.isZero()) {
         model.model.clearHints();
-        model.hint(best.matches);
+        model.hint(hintFor(problem, best));
         solver = newSolver(options.workerCount(), finalBudget);
         solver.getParameters().setRandomSeed(options.randomSeed() + 1);
         long continuationStarted = System.nanoTime();
@@ -348,6 +356,37 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         bound);
   }
 
+  private Duration searchRepairNeighborhoods(
+      RoundOnlyProblem problem, RoundScheduleDeadline deadline, Incumbent best) {
+    long started = System.nanoTime();
+    int number = 0;
+    for (Set<RoundMatchAssignment> movable : RepairNeighborhoods.candidates(problem)) {
+      if (best.finished() || deadline.isExpired()) {
+        break;
+      }
+      number++;
+      RoundModel neighborhood =
+          new RoundModel(
+              problem,
+              () -> ensureDeadline(deadline, "building a repair neighborhood"),
+              null,
+              false);
+      neighborhood.constrainRepairNeighborhood(problem, movable);
+      RoundObjective.add(neighborhood, problem, best.quality);
+      neighborhood.hint(hintFor(problem, best));
+      long budgetMillis = problem.teamIds().size() >= 25 ? (number <= 2 ? 600 : 1_400) : 250;
+      Duration budget = deadline.searchBudget(Duration.ofMillis(budgetMillis));
+      if (budget.isZero()) {
+        break;
+      }
+      long searchStarted = System.nanoTime();
+      CpSolverStatus status =
+          solveModel(neighborhood, newSolver(options.workerCount(), budget), best);
+      tracePhase("repair-neighborhood-" + number, searchStarted, status, best);
+    }
+    return Duration.ofNanos(System.nanoTime() - started);
+  }
+
   private Duration searchPatternFixtures(
       RoundOnlyProblem problem, RoundScheduleDeadline deadline, Incumbent best) {
     Duration allowance = share(deadline, 3, Duration.ofSeconds(18));
@@ -355,7 +394,11 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       return Duration.ZERO;
     }
     long started = System.nanoTime();
-    int ceiling = problem.teamIds().size();
+    int extraBreakAllowance = Math.max(2, problem.teamIds().size() / 4);
+    int ceiling = problem.teamIds().size() + extraBreakAllowance;
+    if (best.score != null) {
+      ceiling = Math.min(ceiling, best.score.breaks() - 1);
+    }
     var candidates =
         AlternatingPatterns.nearMinimum(
             problem, ceiling, () -> ensureDeadline(deadline, "generating venue patterns"));
@@ -471,7 +514,17 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
             + " status="
             + status
             + " breaks="
-            + (best.score == null ? "-" : best.score.breaks()));
+            + (best.score == null ? "-" : best.score.breaks())
+            + (best.quality.minimizeChanges()
+                ? " changes=" + (best.bestChanges == Integer.MAX_VALUE ? "-" : best.bestChanges)
+                : ""));
+  }
+
+  private static List<RoundMatchAssignment> hintFor(RoundOnlyProblem problem, Incumbent incumbent) {
+    if (!incumbent.matches.isEmpty()) {
+      return incumbent.matches;
+    }
+    return problem.repairContext().map(context -> context.previousAssignments()).orElse(List.of());
   }
 
   private CpSolver newSolver(int workers, Duration budget) {
@@ -521,6 +574,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     final RoundScheduleValidator validator = new RoundScheduleValidator();
     List<RoundMatchAssignment> matches = List.of();
     RoundQualityEvaluator.Score score;
+    int bestChanges = Integer.MAX_VALUE;
     final int minimumBreaks;
 
     Incumbent(
@@ -532,14 +586,26 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       this.quality = quality;
       this.publish = publish;
       this.trace = trace;
-      this.minimumBreaks = problem.teamIds().size() - 2;
+      this.minimumBreaks = RoundObjective.minimumBreakLowerBound(problem);
     }
 
     void offer(List<RoundMatchAssignment> assignment) {
       var measured = RoundQualityEvaluator.evaluate(problem, assignment, quality);
-      if (measured.improves(score) && validator.validate(problem, assignment).isValid()) {
+      int changes =
+          quality.minimizeChanges()
+              ? RoundRepairEvaluator.changedMatches(problem, assignment)
+              : Integer.MAX_VALUE;
+      boolean improves =
+          quality.minimizeChanges()
+              ? score == null
+                  || measured.failedConditions() < score.failedConditions()
+                  || (measured.failedConditions() == score.failedConditions()
+                      && changes < bestChanges)
+              : measured.improves(score);
+      if (improves && validator.validate(problem, assignment).isValid()) {
         matches = List.copyOf(assignment);
         score = measured;
+        bestChanges = changes;
         publish.accept(matches);
       }
     }
@@ -547,10 +613,8 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     boolean finished() {
       return score != null
           && score.failedConditions() == 0
-          && (!quality.minimizeBreaks()
-              || (problem.format() == RoundRobinFormat.SINGLE
-                  && problem.teamIds().size() % 2 == 0
-                  && score.breaks() == minimumBreaks));
+          && (!quality.minimizeChanges() || bestChanges == 0)
+          && (!quality.minimizeBreaks() || (minimumBreaks > 0 && score.breaks() == minimumBreaks));
     }
   }
 

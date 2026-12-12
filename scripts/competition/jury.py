@@ -27,7 +27,7 @@ from typing import Any
 
 API_ROOT = "https://hackathon-api.laczynaspilka.pl"
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_PACKAGE_ROOT = REPOSITORY_ROOT / ".datasets" / "pzpn2026"
+DEFAULT_PACKAGE_ROOT = REPOSITORY_ROOT / ".datasets" / "pzpnvol2" / "pzpn2026"
 DEFAULT_SOLVER = REPOSITORY_ROOT / ("solve.cmd" if os.name == "nt" else "solve.sh")
 MAX_RESULT_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -35,17 +35,25 @@ TOTAL_TASK_SECONDS = 60.0
 POST_RESERVE_SECONDS = 5.0
 SAFETY_RESERVE_SECONDS = 3.0
 VALIDATION_RESERVE_SECONDS = 2.0
+SHORT_POST_RESERVE_SECONDS = 1.0
+SHORT_SAFETY_RESERVE_SECONDS = 1.0
+SHORT_VALIDATION_RESERVE_SECONDS = 0.5
 BASE_SOLVER_CAP_SECONDS = 8.0
 LARGE_SOLVER_CAP_SECONDS = 50.0
 HTTP_REQUEST_CAP_SECONDS = 15.0
 RATE_INTERVAL_SECONDS = 1.0
 EXPIRES_CLOCK_MARGIN_SECONDS = 2.0
+SHORT_EXPIRES_CLOCK_MARGIN_SECONDS = 1.0
+STAGE_TWO_KINDS = frozenset({"K3", "K4", "K23"})
+SHORT_TASK_KINDS = frozenset(
+    {"base", "K1", "K5", "K6", "K7", "K8", "K13", "K14", "K15", "K16", "K17", "K18", "K19", "K20"}
+)
 ACTIVE_KINDS = (
-    "K1", "K13", "K14", "K15", "K16", "K17", "K18", "L1", "L2", "L4",
-    "K19", "K20", "K5", "K6", "K7", "K8", "L5",
+    "K1", "K3", "K4", "K5", "K6", "K7", "K8", "K13", "K14", "K15",
+    "K16", "K17", "K18", "K19", "K20", "K23", "L1", "L2", "L4", "L5",
 )
 TEST_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}\Z")
-MAX_PREVIEW_POINTS = 155
+MAX_PREVIEW_POINTS = 195
 
 
 class JuryError(RuntimeError):
@@ -179,7 +187,8 @@ class JuryClient:
         deadline: float | None = None,
         response_limit: int = MAX_RESPONSE_BYTES,
     ) -> HttpResponse:
-        deadline = deadline or (time.monotonic() + self._request_cap_seconds)
+        if deadline is None:
+            deadline = time.monotonic() + self._request_cap_seconds
         self._pace(deadline)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -245,7 +254,7 @@ class JuryClient:
         deadline: float | None = None,
         response_limit: int = MAX_RESPONSE_BYTES,
     ) -> dict[str, Any]:
-        task_deadline = deadline or (time.monotonic() + self._request_cap_seconds)
+        task_deadline = deadline if deadline is not None else time.monotonic() + self._request_cap_seconds
         for attempt in range(2):
             response = self.request(
                 path,
@@ -448,22 +457,92 @@ def run_solver_process(
     }
 
 
+@dataclass(frozen=True)
+class TaskBudgetProfile:
+    total_seconds: float
+    post_reserve_seconds: float
+    safety_reserve_seconds: float
+    validation_reserve_seconds: float
+    expiry_clock_margin_seconds: float
+
+
+def task_budget_profile(kind: str, team_count: int | None = None) -> TaskBudgetProfile:
+    if kind in STAGE_TWO_KINDS:
+        total_seconds = 20.0
+    elif team_count is not None:
+        total_seconds = 10.0 if team_count <= 8 else TOTAL_TASK_SECONDS
+    elif kind in SHORT_TASK_KINDS:
+        total_seconds = 10.0
+    else:
+        total_seconds = TOTAL_TASK_SECONDS
+    if total_seconds <= 20.0:
+        return TaskBudgetProfile(
+            total_seconds,
+            SHORT_POST_RESERVE_SECONDS,
+            SHORT_SAFETY_RESERVE_SECONDS,
+            SHORT_VALIDATION_RESERVE_SECONDS,
+            SHORT_EXPIRES_CLOCK_MARGIN_SECONDS,
+        )
+    return TaskBudgetProfile(
+        total_seconds,
+        POST_RESERVE_SECONDS,
+        SAFETY_RESERVE_SECONDS,
+        VALIDATION_RESERVE_SECONDS,
+        EXPIRES_CLOCK_MARGIN_SECONDS,
+    )
+
+
+def task_request_deadline(
+    started_mono: float, kind: str, team_count: int | None = None
+) -> float:
+    profile = task_budget_profile(kind, team_count)
+    return (
+        started_mono
+        + profile.total_seconds
+        - profile.post_reserve_seconds
+        - profile.safety_reserve_seconds
+    )
+
+
 def task_deadline(started_mono: float, started_wall: float, task: dict[str, Any]) -> float:
-    deadline = started_mono + TOTAL_TASK_SECONDS
+    kind = task.get("kind")
+    if not isinstance(kind, str):
+        raise JuryError("task response has no valid kind")
+    data = task.get("data")
+    teams = data.get("teams") if isinstance(data, dict) else None
+    team_count = len(teams) if isinstance(teams, list) else None
+    profile = task_budget_profile(kind, team_count)
+    deadline = started_mono + profile.total_seconds
     ttl = task.get("ttl_seconds")
     if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl) or ttl <= 0:
         raise JuryError("task response has no valid ttl_seconds")
     deadline = min(deadline, started_mono + float(ttl))
     expires_at = task.get("expires_at")
-    if isinstance(expires_at, str):
+    if expires_at is not None:
         try:
-            parsed = dt.datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=dt.timezone.utc)
-            expires_mono = started_mono + parsed.timestamp() - started_wall - EXPIRES_CLOCK_MARGIN_SECONDS
+            if isinstance(expires_at, str):
+                parsed = dt.datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=dt.timezone.utc)
+                expires_timestamp = parsed.timestamp()
+            elif (
+                type(expires_at) in (int, float)
+                and math.isfinite(expires_at)
+            ):
+                expires_timestamp = float(expires_at)
+            else:
+                raise ValueError("unsupported expires_at type")
+            expires_mono = (
+                started_mono
+                + expires_timestamp
+                - started_wall
+                - profile.expiry_clock_margin_seconds
+            )
             deadline = min(deadline, expires_mono)
-        except ValueError as error:
+        except (OverflowError, OSError, TypeError, ValueError) as error:
             raise JuryError("task response has an invalid expires_at") from error
+    if deadline <= time.monotonic():
+        raise JuryError("task response arrived too close to its deadline")
     return deadline
 
 
@@ -535,13 +614,59 @@ def _api_key() -> str:
 
 
 def _base_tests(status: dict[str, Any]) -> dict[str, bool]:
-    tests = status.get("base_tests")
-    if not isinstance(tests, dict) or not tests or any(
-        not isinstance(name, str) or not TEST_NAME.fullmatch(name) or not isinstance(value, bool)
-        for name, value in tests.items()
-    ):
+    tests: Any = status.get("base_tests")
+    if not isinstance(tests, (dict, list)):
+        all_tests = status.get("tests")
+        if isinstance(all_tests, dict) and "base" in all_tests:
+            tests = all_tests["base"]
+            if isinstance(tests, dict) and "tests" in tests:
+                tests = tests["tests"]
+        elif isinstance(all_tests, dict):
+            tests = {
+                name: record
+                for name, record in all_tests.items()
+                if isinstance(name, str)
+                and (name.startswith("base_") or (isinstance(record, dict) and record.get("kind") == "base"))
+            }
+        else:
+            tests = None
+
+    if isinstance(tests, list):
+        tests = {
+            record.get("test", record.get("name")): record
+            for record in tests
+            if isinstance(record, dict)
+        }
+    if not isinstance(tests, dict) or not tests:
         raise JuryError("GET /status did not return the expected base_tests map")
-    return tests
+
+    parsed: dict[str, bool] = {}
+    for name, record in tests.items():
+        if not isinstance(name, str) or not TEST_NAME.fullmatch(name):
+            raise JuryError("GET /status returned an invalid base test name")
+        passed: bool | None = record if type(record) is bool else None
+        if isinstance(record, dict):
+            if type(record.get("passed")) is bool:
+                passed = record["passed"]
+            else:
+                passed = _pass_state(record.get("verdict", record.get("status")))
+        elif isinstance(record, str):
+            passed = _pass_state(record)
+        if passed is None:
+            raise JuryError("GET /status returned an unrecognized base test status")
+        parsed[name] = passed
+    return parsed
+
+
+def _pass_state(value: Any) -> bool | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().upper()
+    if normalized in {"PASS", "PASSED"}:
+        return True
+    if normalized in {"FAIL", "FAILED", "PENDING", "NOT_RUN"}:
+        return False
+    return None
 
 
 def _print_status(status: dict[str, Any]) -> dict[str, bool]:
@@ -589,15 +714,16 @@ def _run_task(
     package_root: Path,
 ) -> dict[str, Any]:
     deadline = task_deadline(started_mono, started_wall, task)
-    validator_deadline = deadline - POST_RESERVE_SECONDS - SAFETY_RESERVE_SECONDS
-    solver_deadline = validator_deadline - VALIDATION_RESERVE_SECONDS
+    teams = task["data"].get("teams", [])
+    team_count = len(teams) if isinstance(teams, list) else None
+    profile = task_budget_profile(task["kind"], team_count)
+    validator_deadline = deadline - profile.post_reserve_seconds - profile.safety_reserve_seconds
+    solver_deadline = validator_deadline - profile.validation_reserve_seconds
     with tempfile.TemporaryDirectory(prefix="framesync-jury-") as temporary_directory:
         input_path = Path(temporary_directory) / "data.json"
         output_path = Path(temporary_directory) / "result.json"
         input_path.write_text(json.dumps(task["data"], ensure_ascii=False), encoding="utf-8")
-        teams = task["data"].get("teams", [])
-        team_count = len(teams) if isinstance(teams, list) else 0
-        search_cap = BASE_SOLVER_CAP_SECONDS if team_count <= 8 else LARGE_SOLVER_CAP_SECONDS
+        search_cap = BASE_SOLVER_CAP_SECONDS if team_count is not None and team_count <= 8 else LARGE_SOLVER_CAP_SECONDS
         timeout = min(search_cap, solver_deadline - time.monotonic())
         if timeout <= 0:
             raise LocalSolveError("task deadline leaves no time to solve while reserving submission time")
@@ -644,7 +770,7 @@ def _run_task(
         if len(body) > MAX_RESULT_BYTES:
             raise LocalSolveError("solver result exceeds 256 KiB")
         token = task["token"]
-        post_deadline = deadline - SAFETY_RESERVE_SECONDS
+        post_deadline = deadline - profile.safety_reserve_seconds
         if post_deadline - time.monotonic() <= 0:
             raise LocalSolveError("not enough time remains for a safe result submission")
         try:
@@ -677,7 +803,7 @@ def _reconcile_submission(
     original_error: JuryError,
 ) -> dict[str, Any]:
     try:
-        status = client.status(deadline=max(deadline, time.monotonic() + 5.0))
+        status = client.status(deadline=deadline)
         _require_teami_status(status)
     except JuryError as error:
         raise JuryError("submission outcome is ambiguous; status reconciliation failed") from error
@@ -747,11 +873,10 @@ def command_qualify(args: argparse.Namespace) -> int:
     for test in pending:
         cycle_started_mono = time.monotonic()
         cycle_started_wall = time.time()
-        cycle_deadline = cycle_started_mono + TOTAL_TASK_SECONDS
         task = client.task(
             "base",
             test,
-            deadline=cycle_deadline - POST_RESERVE_SECONDS - SAFETY_RESERVE_SECONDS,
+            deadline=task_request_deadline(cycle_started_mono, "base", 8),
         )
         _verify_task_identity(task, "base", test)
         print("solving pending qualification case:", test)
@@ -807,18 +932,47 @@ def _scores_from_status(status: dict[str, Any], kind: str) -> dict[str, float | 
     if not isinstance(tests, dict):
         return {}
     group = tests.get(kind)
-    if isinstance(group, dict):
-        grouped = group.get("tests", group)
+    if isinstance(group, (dict, list)):
+        grouped = group.get("tests", group) if isinstance(group, dict) else group
+        if isinstance(grouped, list):
+            grouped = {
+                record.get("test", record.get("name")): record
+                for record in grouped
+                if isinstance(record, dict)
+            }
         if isinstance(grouped, dict):
-            return {name: _condition_score(record, kind) for name, record in grouped.items()
-                    if TEST_NAME.fullmatch(name) and name not in {"score", "best_score", "count", "points", "verdict"}}
+            metadata = {
+                "score", "best_score", "count", "points", "verdict", "status", "summary",
+                "passed", "total", "tests", "kind", "points_preview",
+            }
+            return {
+                name: _condition_score(record, kind)
+                for name, record in grouped.items()
+                if isinstance(name, str) and TEST_NAME.fullmatch(name) and name not in metadata
+            }
     return {
         name: _condition_score(record, kind)
         for name, record in tests.items()
-        if TEST_NAME.fullmatch(name) and (
+        if isinstance(name, str) and TEST_NAME.fullmatch(name) and (
             (isinstance(record, dict) and record.get("kind") == kind) or name.startswith(kind + "_")
         )
     }
+
+
+def _kind_pool_size(record: Any) -> int | None:
+    if type(record) is int:
+        return record if record > 0 else None
+    if isinstance(record, list):
+        return len(record) or None
+    if isinstance(record, dict):
+        for key in ("count", "total", "size"):
+            count = record.get(key)
+            if type(count) is int and count > 0:
+                return count
+        tests = record.get("tests")
+        if isinstance(tests, list):
+            return len(tests) or None
+    return None
 
 
 def _score_kind(
@@ -827,15 +981,15 @@ def _score_kind(
     *, named_test: str | None = None,
 ) -> None:
     attempted: set[str] = set()
-    misses = 0
-    for _ in range(1 if named_test else min(24, 3 * pool_size)):
+    attempts = 1 if named_test else min(48, max(pool_size + 4, pool_size * 3))
+    for _ in range(attempts):
         if sum(value == 1 for value in known.values()) >= pool_size:
             break
         if named_test:
             requested = named_test
             if known.get(requested) == 1:
                 break
-        elif len(known) < pool_size and misses < 3:
+        elif len(known) < pool_size:
             requested = None
         else:
             remaining = sorted(test for test, score in known.items() if score != 1 and test not in attempted)
@@ -845,15 +999,13 @@ def _score_kind(
         started_mono = time.monotonic()
         started_wall = time.time()
         task = client.task(
-            kind, requested, deadline=started_mono + TOTAL_TASK_SECONDS - POST_RESERVE_SECONDS - SAFETY_RESERVE_SECONDS,
+            kind, requested,
+            deadline=task_request_deadline(started_mono, kind),
         )
         _verify_task_identity(task, kind, requested)
         test = task["test"]
-        if test in known:
-            misses += 1
-        else:
+        if test not in known:
             known[test] = None
-            misses = 0
         if known[test] == 1 or test in attempted:
             print("skipped already covered:", kind, test)
             continue
@@ -872,7 +1024,6 @@ def _score_kind(
         score = _condition_score(response, kind)
         if score is not None and (known[test] is None or score > known[test]):
             known[test] = score
-            misses = 0
         rows.append({
             "kind": kind, "test": test,
             "verdict": _safe_message(response.get("verdict"), api_key, task["token"]),
@@ -927,8 +1078,8 @@ def command_score(args: argparse.Namespace) -> int:
     )
     try:
         for kind in selected:
-            count = catalog.get(kind)
-            if type(count) is not int or count < 1:
+            count = _kind_pool_size(catalog.get(kind))
+            if count is None:
                 print("category absent from /kinds:", kind)
                 continue
             _score_kind(client, kind, count, _scores_from_status(status, kind),

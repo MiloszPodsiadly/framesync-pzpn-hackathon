@@ -68,6 +68,7 @@ final class RoundModel {
       }
     }
     addCoverage(problem);
+    addPlayedPrefix(problem);
     addTeamRounds();
     addStreaks(problem.maximumHomeAwayStreak());
     problem.televisionPicks().forEach(this::addTv);
@@ -80,6 +81,25 @@ final class RoundModel {
       }
       addRestriction(rule);
       currentRule = null;
+    }
+  }
+
+  private void addPlayedPrefix(RoundOnlyProblem problem) {
+    if (problem.repairContext().isEmpty()) {
+      return;
+    }
+    var context = problem.repairContext().orElseThrow();
+    Set<RoundMatchAssignment> previous = Set.copyOf(context.previousAssignments());
+    for (int round = 1; round <= context.playedRounds(); round++) {
+      checkDeadline.run();
+      for (int home = 0; home < teams.size(); home++) {
+        for (int away = 0; away < teams.size(); away++) {
+          if (home != away) {
+            var assignment = new RoundMatchAssignment(teams.get(home), teams.get(away), round);
+            model.addEquality(match(round - 1, home, away), previous.contains(assignment) ? 1 : 0);
+          }
+        }
+      }
     }
   }
 
@@ -264,6 +284,13 @@ final class RoundModel {
     return mirrored && round >= leg ? matches[round - leg][away][home] : matches[round][home][away];
   }
 
+  BoolVar match(RoundMatchAssignment assignment) {
+    return match(
+        assignment.roundNumber() - 1,
+        index.get(assignment.homeTeamId()),
+        index.get(assignment.awayTeamId()));
+  }
+
   List<RoundMatchAssignment> assignments(Predicate<BoolVar> selected) {
     List<RoundMatchAssignment> result = new ArrayList<>();
     for (int r = 0; r < rounds; r++) {
@@ -299,6 +326,21 @@ final class RoundModel {
             model.addHint(variable, selected.contains(variable.getIndex()));
           }
         }
+      }
+    }
+  }
+
+  void constrainRepairNeighborhood(
+      RoundOnlyProblem problem, Set<RoundMatchAssignment> movableAssignments) {
+    var context =
+        problem
+            .repairContext()
+            .orElseThrow(() -> new IllegalArgumentException("Repair neighborhood needs a context"));
+    for (RoundMatchAssignment previous : context.previousAssignments()) {
+      checkDeadline.run();
+      if (previous.roundNumber() > context.playedRounds()
+          && !movableAssignments.contains(previous)) {
+        model.addEquality(match(previous), 1);
       }
     }
   }

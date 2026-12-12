@@ -21,6 +21,19 @@ final class RoundObjective {
     CpModel model = roundModel.model;
     BoolVar[][] homes = roundModel.homes;
     BoolVar[][] aways = roundModel.aways;
+    if (quality.minimizeChanges()) {
+      var repair =
+          problem
+              .repairContext()
+              .orElseThrow(() -> new IllegalArgumentException("Repair objective needs a context"));
+      var retainedAssignments = LinearExpr.newBuilder();
+      repair
+          .previousAssignments()
+          .forEach(match -> retainedAssignments.add(roundModel.match(match)));
+      // Maximizing retained tuples equals minimizing previous assignments absent from the result.
+      model.maximize(retainedAssignments);
+      return;
+    }
     int rounds = homes.length;
     int teams = homes[0].length;
     int leg = problem.roundsPerLeg();
@@ -80,9 +93,9 @@ final class RoundObjective {
     }
 
     if (quality.minimizeBreaks()) {
-      if (teams % 2 == 0 && problem.format() == RoundRobinFormat.SINGLE) {
-        // Two teams with the same alternating pattern cannot meet, so at most two have no break.
-        model.addGreaterOrEqual(totalBreaks, teams - 2);
+      int minimumBreaks = minimumBreakLowerBound(problem);
+      if (minimumBreaks > 0) {
+        model.addGreaterOrEqual(totalBreaks, minimumBreaks);
       }
       objective.add(totalBreaks);
     }
@@ -91,6 +104,19 @@ final class RoundObjective {
     } else {
       model.addLessOrEqual(totalBreaks, breakCeiling);
     }
+  }
+
+  /** Each even-team round-robin leg has at least n-2 venue breaks; mirrored legs double that. */
+  static int minimumBreakLowerBound(RoundOnlyProblem problem) {
+    int teams = problem.teamIds().size();
+    if (teams % 2 != 0) {
+      return 0;
+    }
+    int perLeg = teams - 2;
+    if (problem.format() == RoundRobinFormat.SINGLE) {
+      return perLeg;
+    }
+    return problem.mirrored() ? 2 * perLeg : 0;
   }
 
   private static BoolVar failureFlag(CpModel model, boolean requested) {

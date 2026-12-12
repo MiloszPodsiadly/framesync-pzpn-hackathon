@@ -13,6 +13,7 @@ public record OfficialCompetitionRequest(
     int maxStreak,
     OptionalInt maxBreaksPerTeam,
     List<OfficialTelevisionPick> televisionPicks,
+    List<OfficialTelevisionPick> newTelevisionPicks,
     List<OfficialSecurityPair> securityPairs,
     List<OfficialTeamRounds> homeForbidden,
     List<OfficialTeamRounds> homeRequired,
@@ -22,6 +23,8 @@ public record OfficialCompetitionRequest(
     List<OfficialPair> topMatches,
     List<String> scored,
     String mode,
+    Integer playedRounds,
+    List<OfficialPreviousMatch> previousSchedule,
     Map<String, JsonNode> resourceFields,
     List<String> problems,
     List<String> warnings) {
@@ -29,6 +32,7 @@ public record OfficialCompetitionRequest(
   public OfficialCompetitionRequest {
     teams = List.copyOf(teams);
     televisionPicks = List.copyOf(televisionPicks);
+    newTelevisionPicks = List.copyOf(newTelevisionPicks);
     securityPairs = List.copyOf(securityPairs);
     homeForbidden = List.copyOf(homeForbidden);
     homeRequired = List.copyOf(homeRequired);
@@ -37,6 +41,7 @@ public record OfficialCompetitionRequest(
     securityGroups = List.copyOf(securityGroups);
     topMatches = List.copyOf(topMatches);
     scored = List.copyOf(scored);
+    previousSchedule = List.copyOf(previousSchedule);
     resourceFields = Map.copyOf(resourceFields);
     problems = List.copyOf(problems);
     warnings = List.copyOf(warnings);
@@ -49,6 +54,8 @@ public record OfficialCompetitionRequest(
   public record OfficialPair(String first, String second) {}
 
   public record OfficialTelevisionPick(String id, int round, OfficialPair teams, String home) {}
+
+  public record OfficialPreviousMatch(int round, String home, String away) {}
 
   public record OfficialSecurityPair(String id, OfficialPair teams) {}
 

@@ -72,7 +72,7 @@ Build once, then use the root launchers from any working directory:
 
 ```powershell
 .\gradlew.bat --no-daemon :backend:offline-runner:installDist
-.\solve.cmd --input ".datasets\pzpn2026\tests\base\base_01.input.json" --output "backend\offline-runner\build\base_01.result.json"
+.\solve.cmd --input ".datasets\pzpnvol2\pzpn2026\tests\base\base_01.input.json" --output "backend\offline-runner\build\base_01.result.json"
 ```
 
 Build the Linux competition image from the installed distribution. The build context contains the Linux runtime JARs and MIT license. UID 10000 runs the solver. Mount the input read-only and use a writable directory for the output.
@@ -85,7 +85,7 @@ python -X utf8 scripts/run-pzpn-public-tests.py --image framesync-competition:fs
 python -X utf8 scripts/competition/scale-tests.py --image framesync-competition:fs002 --large-only --measure-peak
 ```
 
-Each test runs a cold container with the network disabled, two CPUs, 1 GiB RAM and 128 PIDs. Extract the official package under `.datasets/pzpn2026` or pass `--package-root`. Add `--measure-peak` to sample peak cgroup memory at process exit.
+Each test runs a cold container with the network disabled, two CPUs, 1 GiB RAM and 128 PIDs. Extract the official package under `.datasets/pzpnvol2/pzpn2026` or pass `--package-root`. Add `--measure-peak` to sample peak cgroup memory at process exit.
 
 The jury client reads `PZPN_API_KEY` from the process or prompts without echo. It submits one task at a time and uses `/status` as the authority for the qualification flag and preview points. Dry runs and mock tests use local data.
 

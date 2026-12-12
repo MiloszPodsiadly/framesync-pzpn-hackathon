@@ -23,17 +23,18 @@ from typing import Any
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_PACKAGE_ROOT = REPOSITORY_ROOT / ".datasets" / "pzpn2026"
+DEFAULT_PACKAGE_ROOT = REPOSITORY_ROOT / ".datasets" / "pzpnvol2" / "pzpn2026"
 DEFAULT_LAUNCHER = REPOSITORY_ROOT / ("solve.cmd" if os.name == "nt" else "solve.sh")
 CONTAINER_SCRATCH = REPOSITORY_ROOT / ".tools" / "competition-checks"
 MAX_OUTPUT_BYTES = 256 * 1024
 HARD_CONDITIONS = {
-    "base", "K1", "K13", "K14", "K15", "K16", "K17", "K18", "L1", "L2", "L4",
+    "base", "K1", "K4", "K13", "K14", "K15", "K16", "K17", "K18", "L1", "L2", "L4",
 }
+STAGE_TWO_CONDITIONS = {"K3", "K4", "K23"}
 ACTIVE_POINTS = {
-    "K1": 10, "K5": 10, "K6": 5, "K7": 10, "K8": 5, "K13": 5, "K14": 5, "K15": 5,
-    "K16": 10, "K17": 10, "K18": 10, "K19": 10, "K20": 15,
-    "L1": 10, "L2": 10, "L4": 10, "L5": 15,
+    "K1": 10, "K3": 15, "K4": 10, "K5": 10, "K6": 5, "K7": 10, "K8": 5,
+    "K13": 5, "K14": 5, "K15": 5, "K16": 10, "K17": 10, "K18": 10,
+    "K19": 10, "K20": 15, "K23": 15, "L1": 10, "L2": 10, "L4": 10, "L5": 15,
 }
 
 
@@ -69,22 +70,35 @@ def runner_command(launcher: Path, input_path: Path, output_path: Path) -> list[
 
 def docker_command(
     image: str, input_path: Path, output_path: Path, *, measure_peak: bool = False,
-    workers: int | None = None, budget_millis: int | None = None,
+    workers: int | None = None, budget_millis: int | None = None, seed: int | None = None,
+    temporary_directory: Path | None = None,
 ) -> tuple[list[str], str]:
     name = "framesync-check-" + uuid.uuid4().hex[:16]
     if input_path.name != "data.json":
         raise ValueError("use a staged input named data.json for the isolated container mount")
     if os.name != "nt":
         output_path.parent.chmod(0o777)
+    if temporary_directory is None:
+        temporary_directory = output_path.parent / "tmp"
+    temporary_directory.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        temporary_directory.chmod(0o777)
     command = [
-        "docker", "run", "--rm", "--name", name, "--network", "none",
-        "--cpus=2", "--memory=1g", "--pids-limit=128",
+        "docker", "run", "--rm", "--name", name, "--network", "none", "--read-only",
+        "--user", "10000:10000", "--cpus=2", "--memory=1g", "--memory-swap=1g",
+        "--pids-limit=128",
         "--mount", f"type=bind,source={input_path},target=/task/data.json,readonly",
         "--mount", f"type=bind,source={output_path.parent},target=/result",
+        "--mount", f"type=bind,source={temporary_directory},target=/tmp",
     ]
     arguments = ["--input", "/task/data.json", "--output", f"/result/{output_path.name}"]
+    java_options = []
     if workers is not None:
-        command.extend(["--env", f"JAVA_TOOL_OPTIONS=-Dframesync.solver.workers={workers}"])
+        java_options.append(f"-Dframesync.solver.workers={workers}")
+    if seed is not None:
+        java_options.append(f"-Dframesync.solver.seed={seed}")
+    if java_options:
+        command.extend(["--env", "JAVA_TOOL_OPTIONS=" + " ".join(java_options)])
     if budget_millis is not None:
         arguments.extend(["--budget-millis", str(budget_millis)])
     if measure_peak:
@@ -327,6 +341,11 @@ def peak_bytes(stderr: bytes) -> int | None:
     return int(memory_peak[1]) if memory_peak else None
 
 
+def budget_for_timeout(timeout_seconds: float, requested_budget_millis: int | None) -> int:
+    maximum = min(58_000, max(1, int(timeout_seconds * 1_000) - 200))
+    return min(requested_budget_millis, maximum) if requested_budget_millis is not None else maximum
+
+
 def public_preview(results: list[dict[str, Any]]) -> dict[str, Any]:
     by_condition: dict[str, Any] = {}
     total = Fraction()
@@ -409,6 +428,7 @@ def run_case(
     stop_after_result: bool,
     workers: int | None = None,
     budget_millis: int | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     if image:
         CONTAINER_SCRATCH.mkdir(parents=True, exist_ok=True)
@@ -422,9 +442,12 @@ def run_case(
             shutil.copyfile(input_path, staged_input)
             output_path = scratch / "output" / "result.json"
             output_path.parent.mkdir()
+            temporary_directory = scratch / "tmp"
+            temporary_directory.mkdir()
             command, name = docker_command(
                 image, staged_input, output_path, measure_peak=measure_peak,
-                workers=workers, budget_millis=budget_millis,
+                workers=workers, budget_millis=budget_millis, seed=seed,
+                temporary_directory=temporary_directory,
             )
         else:
             output_path = scratch / "result.json"
@@ -469,6 +492,8 @@ def run_case(
     ]
     return {
         "test": test_name,
+        "timeout_seconds": timeout_seconds,
+        "target_seconds": target_seconds,
         "verdict": verdict,
         "status": response_status,
         "exit_code": solver["exit_code"],
@@ -481,6 +506,7 @@ def run_case(
         "last_atomic_result_java_ms": float(publications[-1]) if publications else None,
         "search_phases": phases,
         "breaks": report.get("breaks"),
+        "changed_matches": report.get("changed_matches"),
         "condition_scores": score_summary(report),
         "false_infeasible": report.get("false_infeasible", False),
         "objective_bound": float(objective_bound[1]) if objective_bound else None,
@@ -491,6 +517,11 @@ def run_case(
         "target_ok": target_ok,
         "passed": verdict == "PASS" and validator_exit_code == 0 and process_ok and target_ok and validator_error is None,
         "validator_error": validator_error,
+        "stderr_tail": (
+            solver["stderr"][-4000:].decode("utf-8", errors="replace")
+            if output_size is None or solver["exit_code"] not in (0, None)
+            else None
+        ),
     }
 
 
@@ -505,6 +536,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--image", help="run the final Docker image in an isolated container per case")
     parser.add_argument("--measure-peak", action="store_true", help="read the final image cgroup peak")
     parser.add_argument("--workers", type=int, choices=(1, 2), help="CP-SAT workers for Docker benchmarks")
+    parser.add_argument("--seed", type=int, help="deterministic CP-SAT random seed for Docker benchmarks")
     parser.add_argument("--budget-millis", type=int, help="trusted JVM budget for the file protocol")
     parser.add_argument("--stop-after-result", action="store_true", help="force stop after an atomic result appears")
     parser.add_argument("--test", help="run one exact public test name from the selected suite")
@@ -512,8 +544,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--suite", default="base", help="official condition code, hard, or all")
     parser.add_argument("--timeout-seconds", type=float, default=10)
     parser.add_argument("--target-seconds", type=float, default=8)
-    parser.add_argument("--large-timeout-seconds", type=float)
-    parser.add_argument("--large-target-seconds", type=float)
+    parser.add_argument("--large-timeout-seconds", type=float, default=60)
+    parser.add_argument("--large-target-seconds", type=float, default=60)
+    parser.add_argument("--stage-two-timeout-seconds", type=float, default=20)
+    parser.add_argument("--stage-two-target-seconds", type=float, default=20)
     parser.add_argument("--relabel-probe", action="store_true")
     parser.add_argument("--relabel-selected", type=int, default=0, metavar="N",
                         help="also verify N relabeled and shuffled copies of every selected case")
@@ -532,10 +566,18 @@ def main(argv: list[str] | None = None) -> int:
         cases = [case for case in cases if case[0] == args.test]
         if not cases:
             parser.error("--test is not in the selected suite")
-    if (args.measure_peak or args.workers) and not args.image:
-        parser.error("--measure-peak and --workers require --image")
+    if (args.measure_peak or args.workers or args.seed is not None) and not args.image:
+        parser.error("--measure-peak, --workers and --seed require --image")
+    if args.seed is not None and args.seed < 0:
+        parser.error("--seed must be non-negative")
     if args.budget_millis is not None and not 1 <= args.budget_millis <= 58000:
         parser.error("--budget-millis must be between 1 and 58000")
+    if min(args.timeout_seconds, args.target_seconds, args.large_timeout_seconds, args.large_target_seconds) <= 0:
+        parser.error("timeout and target durations must be positive")
+    if not 0 < args.stage_two_timeout_seconds <= 20:
+        parser.error("--stage-two-timeout-seconds must be greater than 0 and at most 20")
+    if not 0 < args.stage_two_target_seconds <= 20:
+        parser.error("--stage-two-target-seconds must be greater than 0 and at most 20")
     if not 0 <= args.relabel_selected <= 10:
         parser.error("--relabel-selected must be between 0 and 10")
     results = []
@@ -544,8 +586,17 @@ def main(argv: list[str] | None = None) -> int:
     for test_name, input_path, expected_path in cases:
         input_data = json.loads(input_path.read_text(encoding="utf-8"))
         large = len(input_data.get("teams", [])) > 8
-        timeout = (args.large_timeout_seconds if large else None) or args.timeout_seconds
-        target = (args.large_target_seconds if large else None) or args.target_seconds
+        stage_two = bool(STAGE_TWO_CONDITIONS.intersection(input_data.get("scored", [])))
+        if stage_two:
+            timeout = args.stage_two_timeout_seconds
+            target = args.stage_two_target_seconds
+        else:
+            timeout = args.large_timeout_seconds if large else args.timeout_seconds
+            target = args.large_target_seconds if large else args.target_seconds
+        category_limit = 20 if stage_two else (60 if large else 10)
+        timeout = min(timeout, category_limit)
+        target = min(target, timeout)
+        budget_millis = budget_for_timeout(timeout, args.budget_millis)
         result = run_case(
             test_name,
             package_root,
@@ -559,9 +610,11 @@ def main(argv: list[str] | None = None) -> int:
             args.measure_peak,
             args.stop_after_result,
             args.workers,
-            args.budget_millis,
+            budget_millis,
+            args.seed,
         )
         result["scored"] = input_data.get("scored", [])
+        result["seed"] = args.seed if args.seed is not None else 2027
         results.append(result)
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         if result["validator_error"]:
@@ -574,7 +627,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"{test_name}_relabel_{variant + 1}", package_root, launcher, transformed,
                     expected_path, timeout, target, working_directory, args.image, args.measure_peak,
                     args.stop_after_result,
-                    args.workers, args.budget_millis,
+                    args.workers, budget_millis, args.seed,
                 )
             probes.append(probe)
             print(json.dumps(probe, ensure_ascii=False, sort_keys=True))
@@ -601,7 +654,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.measure_peak,
                 args.stop_after_result,
                 args.workers,
-                args.budget_millis,
+                budget_for_timeout(args.timeout_seconds, args.budget_millis),
+                args.seed,
             )
         probes.append(probe)
         print(json.dumps(probe, ensure_ascii=False, sort_keys=True))
@@ -621,7 +675,13 @@ def main(argv: list[str] | None = None) -> int:
         "relabel_probe": all(probe["passed"] for probe in probes) if probes else None,
         "fastest_wall_ms": fastest,
         "slowest_wall_ms": slowest,
-        "target_seconds": args.target_seconds,
+        "time_limits_seconds_by_test": {
+            result["test"]: {
+                "timeout": result["timeout_seconds"],
+                "target": result["target_seconds"],
+            }
+            for result in base_results
+        },
         "result": "PASS" if all_passed else "FAIL",
     }
     print(json.dumps(summary, ensure_ascii=False, sort_keys=True))

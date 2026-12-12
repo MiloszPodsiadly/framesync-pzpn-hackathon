@@ -3,11 +3,13 @@ package com.framesync.scheduling;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.framesync.application.port.out.RoundScheduleDeadline;
+import com.framesync.application.validation.RoundQualityEvaluator;
 import com.framesync.application.validation.RoundScheduleValidationReport;
 import com.framesync.application.validation.RoundScheduleValidator;
 import com.framesync.domain.Ids.TeamId;
 import com.framesync.domain.RoundMatchAssignment;
 import com.framesync.domain.RoundOnlyProblem;
+import com.framesync.domain.RoundQuality;
 import com.framesync.domain.RoundRobinFormat;
 import com.framesync.domain.RoundSchedulingReason;
 import com.framesync.domain.RoundSchedulingResult;
@@ -91,6 +93,47 @@ class CpSatRoundScheduleSolverTest {
     assertThat(result.assignments()).hasSize(12);
     assertThat(new RoundScheduleValidator().validate(problem, result.assignments()).violations())
         .isEmpty();
+  }
+
+  @Test
+  void minimizesBreaksAcrossBothMirroredLegsIncludingTheirBoundary() {
+    List<TeamId> teams = teams(4);
+    RoundOnlyProblem problem =
+        new RoundOnlyProblem(
+            teams,
+            sequence(6),
+            RoundRobinFormat.DOUBLE,
+            List.of(),
+            List.of(),
+            3,
+            OptionalInt.empty(),
+            false,
+            true,
+            List.of());
+    RoundQuality quality = new RoundQuality(true, false, OptionalInt.empty(), false);
+
+    var outcome =
+        new CpSatRoundScheduleSolver(OPTIONS)
+            .solveCompetition(
+                problem,
+                new RoundScheduleDeadline(System.nanoTime(), Duration.ofSeconds(10), Duration.ZERO),
+                quality,
+                false,
+                false,
+                ignored -> {},
+                () -> {},
+                ignored -> {});
+
+    assertThat(outcome.schedule().status()).isIn(SolverStatus.OPTIMAL, SolverStatus.FEASIBLE);
+    assertThat(
+            new RoundScheduleValidator()
+                .validate(problem, outcome.schedule().assignments())
+                .isValid())
+        .isTrue();
+    assertThat(
+            RoundQualityEvaluator.evaluate(problem, outcome.schedule().assignments(), quality)
+                .breaks())
+        .isEqualTo(4);
   }
 
   @Test

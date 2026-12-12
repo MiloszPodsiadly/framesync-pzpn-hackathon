@@ -5,11 +5,13 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.framesync.application.port.out.RoundScheduleDeadline;
 import com.framesync.application.validation.RoundQualityEvaluator;
+import com.framesync.application.validation.RoundRepairEvaluator;
 import com.framesync.application.validation.RoundScheduleValidator;
 import com.framesync.domain.Ids.TeamId;
 import com.framesync.domain.RoundMatchAssignment;
 import com.framesync.domain.RoundOnlyProblem;
 import com.framesync.domain.RoundQuality;
+import com.framesync.domain.RoundRepairContext;
 import com.framesync.domain.RoundRestriction;
 import com.framesync.domain.RoundRobinFormat;
 import com.framesync.domain.RoundSchedulingResult;
@@ -36,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 
 /** Official file-based protocol adapter; the internal local JSON protocol remains separate. */
 public final class OfficialOfflineRunner {
@@ -101,8 +104,10 @@ public final class OfficialOfflineRunner {
     if (unsupported != null) {
       return output.write(unknownResult(unsupported));
     }
-    int budgetMillis =
-        Math.min(arguments.budgetMillis(), request.teams().size() <= 8 ? 8_000 : MAX_BUDGET_MILLIS);
+    boolean stageTwo = request.scored().stream().anyMatch(Set.of("K3", "K4", "K23")::contains);
+    int categoryBudgetMillis =
+        stageTwo ? 20_000 : request.teams().size() <= 8 ? 8_000 : MAX_BUDGET_MILLIS;
+    int budgetMillis = Math.min(arguments.budgetMillis(), categoryBudgetMillis);
     Duration totalBudget = Duration.ofMillis(budgetMillis);
     Duration reserve = Duration.ofMillis(Math.min(750, budgetMillis / 8));
     RoundScheduleDeadline deadline = new RoundScheduleDeadline(jvmStartedAt, totalBudget, reserve);
@@ -114,20 +119,32 @@ public final class OfficialOfflineRunner {
     }
 
     try {
-      RoundOnlyMapping mapping = toRoundOnlyProblem(request);
+      boolean repair = "in_season".equals(request.mode());
+      RoundScheduleValidator validator = new RoundScheduleValidator();
+      if (repair) {
+        RoundOnlyMapping originalRules = toRoundOnlyProblem(request, false, false);
+        List<RoundMatchAssignment> previous =
+            previousAssignments(request, originalRules.externalNames());
+        if (!validator.validate(originalRules.problem(), previous, deadline).isValid()) {
+          return output.write(
+              invalidInput("K23: previous_schedule violates the original league rules"));
+        }
+      }
+      RoundOnlyMapping mapping = toRoundOnlyProblem(request, true, repair);
       List<String> scored = request.scored();
       RoundQuality quality =
           new RoundQuality(
-              scored.contains("K5") || scored.contains("L5"),
-              scored.contains("K6"),
-              scored.contains("K7") ? request.maxBreaksPerTeam() : OptionalInt.empty(),
-              scored.contains("K8"));
+              !repair && (scored.contains("K3") || scored.contains("K5") || scored.contains("L5")),
+              !repair && scored.contains("K6"),
+              !repair && scored.contains("K7") ? request.maxBreaksPerTeam() : OptionalInt.empty(),
+              !repair && scored.contains("K8"),
+              repair);
       int workers =
           Math.clamp(
               Integer.getInteger("framesync.solver.workers", quality.active() ? 2 : 1), 1, 2);
-      SolverOptions options = new SolverOptions(totalBudget, workers, 2027);
+      int randomSeed = Integer.getInteger("framesync.solver.seed", 2027);
+      SolverOptions options = new SolverOptions(totalBudget, workers, randomSeed);
       CpSatRoundScheduleSolver solver = new CpSatRoundScheduleSolver(options);
-      RoundScheduleValidator validator = new RoundScheduleValidator();
       var execution =
           solver.solveCompetition(
               mapping.problem(),
@@ -140,7 +157,12 @@ public final class OfficialOfflineRunner {
                     && validator.validate(mapping.problem(), matches).isValid()) {
                   int breaks =
                       RoundQualityEvaluator.evaluate(mapping.problem(), matches, quality).breaks();
-                  output.write(feasibleResult(matches, mapping.externalNames(), breaks));
+                  OptionalInt changes =
+                      repair
+                          ? OptionalInt.of(
+                              RoundRepairEvaluator.changedMatches(mapping.problem(), matches))
+                          : OptionalInt.empty();
+                  output.write(feasibleResult(matches, mapping.externalNames(), breaks, changes));
                 }
               },
               () -> output.write(infeasibleResult(Optional.empty())),
@@ -176,7 +198,8 @@ public final class OfficialOfflineRunner {
     }
   }
 
-  private static RoundOnlyMapping toRoundOnlyProblem(OfficialCompetitionRequest request) {
+  private static RoundOnlyMapping toRoundOnlyProblem(
+      OfficialCompetitionRequest request, boolean includeCurrentRules, boolean includeRepair) {
     Map<String, TeamId> teamIds = new HashMap<>();
     Map<TeamId, String> externalNames = new HashMap<>();
     for (int index = 0; index < request.teams().size(); index++) {
@@ -193,7 +216,12 @@ public final class OfficialOfflineRunner {
       rounds.add(round);
     }
     List<RoundRestriction> restrictions = new ArrayList<>();
-    for (var pick : request.televisionPicks()) {
+    List<OfficialCompetitionRequest.OfficialTelevisionPick> televisionPicks =
+        new ArrayList<>(request.televisionPicks());
+    if (includeCurrentRules) {
+      televisionPicks.addAll(request.newTelevisionPicks());
+    }
+    for (var pick : televisionPicks) {
       var pair = toPair(pick.teams(), teamIds);
       var rule =
           pick.home() == null
@@ -208,33 +236,45 @@ public final class OfficialOfflineRunner {
           new RoundRestriction.SecurityPair(
               pair.id(), new SameRoundHomeConflict(ids.first(), ids.second())));
     }
-    for (var window : request.homeForbidden()) {
-      restrictions.add(
-          new RoundRestriction.HomeWindow(
-              window.id(), teamIds.get(window.team()), window.rounds(), false));
-    }
-    for (var window : request.homeRequired()) {
-      restrictions.add(
-          new RoundRestriction.HomeWindow(
-              window.id(), teamIds.get(window.team()), window.rounds(), true));
-    }
-    for (var forbidden : request.forbiddenMatches()) {
-      restrictions.add(
-          new RoundRestriction.ForbiddenMatch(
-              forbidden.id(), toPair(forbidden.teams(), teamIds), forbidden.rounds()));
-    }
-    for (var separation : request.separatedMatches()) {
-      restrictions.add(
-          new RoundRestriction.Separation(
-              separation.id(), toPair(separation.firstMatch(), teamIds),
-              toPair(separation.secondMatch(), teamIds), separation.minimumGap()));
-    }
-    for (var group : request.securityGroups()) {
-      restrictions.add(
-          new RoundRestriction.SecurityGroup(
-              group.id(), group.teams().stream().map(teamIds::get).toList(), group.maximumHome()));
+    if (includeCurrentRules) {
+      for (var window : request.homeForbidden()) {
+        restrictions.add(
+            new RoundRestriction.HomeWindow(
+                window.id(), teamIds.get(window.team()), window.rounds(), false));
+      }
+      for (var window : request.homeRequired()) {
+        restrictions.add(
+            new RoundRestriction.HomeWindow(
+                window.id(), teamIds.get(window.team()), window.rounds(), true));
+      }
+      for (var forbidden : request.forbiddenMatches()) {
+        restrictions.add(
+            new RoundRestriction.ForbiddenMatch(
+                forbidden.id(), toPair(forbidden.teams(), teamIds), forbidden.rounds()));
+      }
+      for (var separation : request.separatedMatches()) {
+        restrictions.add(
+            new RoundRestriction.Separation(
+                separation.id(),
+                toPair(separation.firstMatch(), teamIds),
+                toPair(separation.secondMatch(), teamIds),
+                separation.minimumGap()));
+      }
+      for (var group : request.securityGroups()) {
+        restrictions.add(
+            new RoundRestriction.SecurityGroup(
+                group.id(),
+                group.teams().stream().map(teamIds::get).toList(),
+                group.maximumHome()));
+      }
     }
     boolean mirrored = request.legs() == 2;
+    Optional<RoundRepairContext> repairContext =
+        includeRepair
+            ? Optional.of(
+                new RoundRepairContext(
+                    request.playedRounds(), previousAssignments(request, externalNames)))
+            : Optional.empty();
     RoundOnlyProblem problem =
         new RoundOnlyProblem(
             teams,
@@ -246,8 +286,21 @@ public final class OfficialOfflineRunner {
             OptionalInt.empty(),
             request.allowByes(),
             mirrored,
-            restrictions);
+            restrictions,
+            repairContext);
     return new RoundOnlyMapping(problem, Map.copyOf(externalNames));
+  }
+
+  private static List<RoundMatchAssignment> previousAssignments(
+      OfficialCompetitionRequest request, Map<TeamId, String> externalNames) {
+    Map<String, TeamId> teamIds = new HashMap<>();
+    externalNames.forEach((id, name) -> teamIds.put(name, id));
+    return request.previousSchedule().stream()
+        .map(
+            match ->
+                new RoundMatchAssignment(
+                    teamIds.get(match.home()), teamIds.get(match.away()), match.round()))
+        .toList();
   }
 
   private static RoundRestriction.Pair toPair(
@@ -256,8 +309,9 @@ public final class OfficialOfflineRunner {
   }
 
   private static String unsupportedReason(OfficialCompetitionRequest request) {
-    if (request.mode() != null) {
-      return "mode in_season is not supported by this offline solver";
+    if (request.mode() != null
+        && (!"in_season".equals(request.mode()) || !request.scored().contains("K23"))) {
+      return "the requested in-season mode is not supported for these conditions";
     }
     if (request.teams().size() > CURRENT_TEAM_CAPACITY) {
       return "the competition runtime supports at most 25 teams";
@@ -271,7 +325,10 @@ public final class OfficialOfflineRunner {
   }
 
   private static ObjectNode feasibleResult(
-      List<RoundMatchAssignment> assignments, Map<TeamId, String> externalNames, int breaks) {
+      List<RoundMatchAssignment> assignments,
+      Map<TeamId, String> externalNames,
+      int breaks,
+      OptionalInt changedMatches) {
     ObjectNode output = OBJECT_MAPPER.createObjectNode();
     output.put("status", "FEASIBLE");
     ArrayNode matches = output.putArray("matches");
@@ -281,7 +338,9 @@ public final class OfficialOfflineRunner {
       match.put("home", externalNames.get(assignment.homeTeamId()));
       match.put("away", externalNames.get(assignment.awayTeamId()));
     }
-    output.putObject("penalties").put("breaks", breaks);
+    ObjectNode penalties = output.putObject("penalties");
+    penalties.put("breaks", breaks);
+    changedMatches.ifPresent(value -> penalties.put("changed_matches", value));
     return output;
   }
 
