@@ -10,6 +10,7 @@ import com.framesync.domain.Ids.TeamId;
 import com.framesync.domain.RoundMatchAssignment;
 import com.framesync.domain.RoundOnlyProblem;
 import com.framesync.domain.RoundQuality;
+import com.framesync.domain.RoundRestriction;
 import com.framesync.domain.RoundRobinFormat;
 import com.framesync.domain.RoundSchedulingReason;
 import com.framesync.domain.RoundSchedulingResult;
@@ -104,13 +105,14 @@ class CpSatRoundScheduleSolverTest {
             teams,
             sequence(6),
             RoundRobinFormat.DOUBLE,
-            List.of(),
+            List.of(TelevisionPick.oriented(teams.get(0), teams.get(3), 4, teams.get(3))),
             List.of(),
             3,
             OptionalInt.empty(),
             false,
             true,
-            List.of());
+            List.of(
+                new RoundRestriction.HomeWindow("return-home", teams.get(0), List.of(6), true)));
     RoundQuality quality = new RoundQuality(true, false, OptionalInt.empty(), false);
 
     var outcome =
@@ -126,15 +128,95 @@ class CpSatRoundScheduleSolverTest {
                 ignored -> {});
 
     assertThat(outcome.schedule().status()).isIn(SolverStatus.OPTIMAL, SolverStatus.FEASIBLE);
-    assertThat(
-            new RoundScheduleValidator()
-                .validate(problem, outcome.schedule().assignments())
-                .isValid())
-        .isTrue();
-    assertThat(
-            RoundQualityEvaluator.evaluate(problem, outcome.schedule().assignments(), quality)
-                .breaks())
-        .isEqualTo(6);
+    var assignments = outcome.schedule().assignments();
+    assertThat(new RoundScheduleValidator().validate(problem, assignments).isValid()).isTrue();
+    for (var game : assignments) {
+      if (game.roundNumber() <= 3) {
+        assertThat(assignments)
+            .contains(
+                new RoundMatchAssignment(
+                    game.awayTeamId(), game.homeTeamId(), game.roundNumber() + 3));
+      }
+    }
+    int total = 0;
+    int seam = 0;
+    for (var team : teams) {
+      boolean[] home = new boolean[6];
+      for (var game : assignments) {
+        if (game.homeTeamId().equals(team)) {
+          home[game.roundNumber() - 1] = true;
+        }
+      }
+      for (int round = 1; round < home.length; round++) {
+        if (home[round - 1] == home[round]) {
+          total++;
+          if (round == 3) {
+            seam++;
+          }
+        }
+      }
+    }
+    assertThat(seam).isEqualTo(2);
+    assertThat(total).isEqualTo(6);
+    assertThat(RoundQualityEvaluator.evaluate(problem, assignments, quality).breaks())
+        .isEqualTo(total);
+  }
+
+  @Test
+  void publishesOnlyStrictlyImprovingValidMirroredSchedules() {
+    List<TeamId> teams = teams(4);
+    TeamId a = teams.get(0);
+    TeamId b = teams.get(1);
+    TeamId c = teams.get(2);
+    TeamId d = teams.get(3);
+    var quality = new RoundQuality(true, false, OptionalInt.empty(), false);
+    var problem =
+        new RoundOnlyProblem(
+            teams,
+            sequence(6),
+            RoundRobinFormat.DOUBLE,
+            List.of(),
+            List.of(),
+            3,
+            OptionalInt.empty(),
+            false,
+            true,
+            List.of());
+    var firstLeg =
+        List.of(
+            new RoundMatchAssignment(a, d, 1),
+            new RoundMatchAssignment(b, c, 1),
+            new RoundMatchAssignment(a, c, 2),
+            new RoundMatchAssignment(d, b, 2),
+            new RoundMatchAssignment(b, a, 3),
+            new RoundMatchAssignment(c, d, 3));
+    var better = mirroredSeason(firstLeg);
+    var differentOrientation = new ArrayList<>(firstLeg);
+    differentOrientation.set(3, new RoundMatchAssignment(b, d, 2));
+    var worse = mirroredSeason(differentOrientation);
+    var publications = new ArrayList<List<RoundMatchAssignment>>();
+    var incumbent =
+        new CpSatRoundScheduleSolver.Incumbent(problem, quality, publications::add, ignored -> {});
+
+    incumbent.offer(worse);
+    incumbent.offer(firstLeg);
+    incumbent.offer(better);
+    incumbent.offer(worse);
+    incumbent.offer(better);
+
+    assertThat(publications).containsExactly(worse, better);
+    assertThat(RoundQualityEvaluator.evaluate(problem, worse, quality).breaks()).isEqualTo(14);
+    assertThat(incumbent.score.breaks()).isEqualTo(6);
+    assertThat(incumbent.matches).isEqualTo(better);
+  }
+
+  private static List<RoundMatchAssignment> mirroredSeason(List<RoundMatchAssignment> firstLeg) {
+    var season = new ArrayList<>(firstLeg);
+    for (var game : firstLeg) {
+      season.add(
+          new RoundMatchAssignment(game.awayTeamId(), game.homeTeamId(), game.roundNumber() + 3));
+    }
+    return season;
   }
 
   @Test

@@ -6,7 +6,7 @@ import com.framesync.domain.RoundRobinFormat;
 import java.time.Duration;
 import java.util.Objects;
 
-/** Time allocation for the stage-two 16-team, single-leg breaks-only split search. */
+/** Time allocation for the stage-two breaks-only search policies. */
 final class SplitSearchBudget {
   private static final Duration MIN_CAP_ATTEMPT = Duration.ofMillis(750);
 
@@ -24,6 +24,26 @@ final class SplitSearchBudget {
         && problem.repairContext().isEmpty()
         && RoundObjective.breaksOnly(quality)
         && !explainConflict;
+  }
+
+  static boolean appliesToMirrored(
+      SolverOptions options,
+      RoundOnlyProblem problem,
+      RoundQuality quality,
+      boolean explainConflict) {
+    return options.shortBreakPortfolio()
+        && problem.teamIds().size() == 24
+        && problem.format() == RoundRobinFormat.DOUBLE
+        && problem.mirrored()
+        && problem.repairContext().isEmpty()
+        && RoundObjective.breaksOnly(quality)
+        && !explainConflict;
+  }
+
+  static Duration mirroredNeighborhoodBudget(Duration searchBudget, boolean hasIncumbent) {
+    return hasIncumbent && searchBudget.compareTo(Duration.ofSeconds(8)) > 0
+        ? Duration.ofMillis(1850)
+        : Duration.ZERO;
   }
 
   static Duration boundedPhaseAllowance(Duration portfolioBudget) {

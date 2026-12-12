@@ -79,6 +79,45 @@ class SplitSearchBudgetTest {
   }
 
   @Test
+  void enablesMirroredPolicyOnlyForTwentyFourTeamStageTwoBreaksOptimization() {
+    var mirrored = problem(24, RoundRobinFormat.DOUBLE, true);
+    assertThat(SplitSearchBudget.appliesToMirrored(STAGE_TWO, mirrored, BREAKS_ONLY, false))
+        .isTrue();
+    assertThat(SplitSearchBudget.appliesToMirrored(STAGE_TWO, mirrored, BREAKS_ONLY, true))
+        .isFalse();
+    assertThat(SplitSearchBudget.appliesToMirrored(STAGE_TWO, mirrored, RoundQuality.none(), false))
+        .isFalse();
+    assertThat(
+            SplitSearchBudget.appliesToMirrored(
+                new SolverOptions(Duration.ofSeconds(20), 2, 2027), mirrored, BREAKS_ONLY, false))
+        .isFalse();
+    for (var excluded :
+        List.of(
+            problem(20, RoundRobinFormat.SINGLE),
+            problem(24, RoundRobinFormat.SINGLE),
+            problem(24, RoundRobinFormat.DOUBLE),
+            problem(20, RoundRobinFormat.DOUBLE, true),
+            problem(23, RoundRobinFormat.DOUBLE, true, false, true),
+            problem(24, RoundRobinFormat.DOUBLE, true, true))) {
+      assertThat(SplitSearchBudget.appliesToMirrored(STAGE_TWO, excluded, BREAKS_ONLY, false))
+          .as(
+              "%s teams, %s, mirrored=%s",
+              excluded.teamIds().size(), excluded.format(), excluded.mirrored())
+          .isFalse();
+    }
+  }
+
+  @Test
+  void mirroredAllowanceRequiresAnIncumbentAndTimeForFullSearch() {
+    assertThat(SplitSearchBudget.mirroredNeighborhoodBudget(Duration.ofSeconds(15), true))
+        .isEqualTo(Duration.ofMillis(1850));
+    assertThat(SplitSearchBudget.mirroredNeighborhoodBudget(Duration.ofSeconds(15), false))
+        .isZero();
+    assertThat(SplitSearchBudget.mirroredNeighborhoodBudget(Duration.ofSeconds(8), true)).isZero();
+    assertThat(SplitSearchBudget.mirroredNeighborhoodBudget(Duration.ZERO, true)).isZero();
+  }
+
+  @Test
   void limitsCappedSearchToTwentyPercentAndProtectsFortyPercentForRestart() {
     Duration portfolio = Duration.ofSeconds(20);
 
