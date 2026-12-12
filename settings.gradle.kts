@@ -19,7 +19,5 @@ include(
     "backend:domain",
     "backend:application",
     "backend:scheduling-engine",
-    "backend:infrastructure",
-    "backend:bootstrap",
     "backend:offline-runner",
 )

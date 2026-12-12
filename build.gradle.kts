@@ -7,7 +7,6 @@ import org.gradle.jvm.toolchain.JavaLanguageVersion
 import org.gradle.api.plugins.JavaPluginExtension
 
 plugins {
-    alias(libs.plugins.spring.boot) apply false
     alias(libs.plugins.spotless) apply false
 }
 

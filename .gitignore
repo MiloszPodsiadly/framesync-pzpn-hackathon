@@ -3,8 +3,8 @@
 .idea/
 .env
 .env.*
-!.env.example
 .tools/
+prompts/
 .datasets/
 .jury-work/
 .jury-results/
