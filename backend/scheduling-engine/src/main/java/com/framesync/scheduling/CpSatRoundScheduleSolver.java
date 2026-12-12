@@ -321,6 +321,8 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     }
     boolean splitSearch =
         !focused && largeBreakOptimization && searchBudget.compareTo(Duration.ofSeconds(8)) > 0;
+    boolean useSmallLeagueOrientationProbe =
+        SplitSearchBudget.applies(options, problem, quality, explainConflict);
     boolean interleave =
         focused
             && policy != ShortBreakPolicy.CONTINUOUS
@@ -408,8 +410,24 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         && cpStatus != CpSolverStatus.OPTIMAL
         && cpStatus != CpSolverStatus.INFEASIBLE
         && !best.finished()) {
-      boolean optimal =
-          improveBreakBound(problem, quality, deadline, best, searchStartedAt, searchBudget);
+      boolean optimal;
+      if (useSmallLeagueOrientationProbe) {
+        Duration maximumProbe =
+            SplitSearchBudget.nextBoundedPhase(
+                searchBudget,
+                Duration.ofNanos(System.nanoTime() - searchStartedAt),
+                Duration.ZERO,
+                best.score != null);
+        Duration probeBudget = available(deadline, maximumProbe);
+        if (probeBudget.compareTo(Duration.ofMillis(750)) >= 0) {
+          optimizeFixedFixtures(
+              problem, deadline, best, best.matches, true, best.score.breaks() - 2, probeBudget);
+        }
+        optimal = best.finished();
+      } else {
+        optimal =
+            improveBreakBound(problem, quality, deadline, best, searchStartedAt, searchBudget);
+      }
       Duration remaining = searchBudget.minusNanos(System.nanoTime() - searchStartedAt);
       Duration finalBudget = available(deadline, remaining);
       if (optimal || best.finished()) {
@@ -984,7 +1002,9 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     }
     int lowerBound = best.minimumBreaks;
     for (int attempt = 0; attempt < 3 && !best.finished(); attempt++) {
-      Duration remaining = portfolioBudget.minusNanos(System.nanoTime() - portfolioStarted);
+      long now = System.nanoTime();
+      Duration elapsedPortfolio = Duration.ofNanos(now - portfolioStarted);
+      Duration remaining = portfolioBudget.minus(elapsedPortfolio);
       Duration budget = available(deadline, remaining.dividedBy(2));
       if (budget.compareTo(Duration.ofMillis(750)) < 0) {
         return false;
@@ -995,11 +1015,16 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       int ceiling = attempt == 0 ? Math.max(lowerBound, before - 4) : before - 2;
       CpSolverStatus repairStatus =
           solveBreakCap(problem, quality, deadline, best, ceiling, budget, attempt);
-      if (repairStatus == CpSolverStatus.INFEASIBLE && ceiling == before - 2) {
+      if (capProvesCurrentIncumbentOptimal(repairStatus, ceiling, before)) {
         return true;
       }
     }
     return best.finished();
+  }
+
+  static boolean capProvesCurrentIncumbentOptimal(
+      CpSolverStatus capStatus, int ceiling, int incumbentBreaks) {
+    return capStatus == CpSolverStatus.INFEASIBLE && ceiling == incumbentBreaks - 2;
   }
 
   private void improveBreakNeighborhoods(
@@ -1166,7 +1191,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     }
   }
 
-  private static final class Incumbent {
+  static final class Incumbent {
     final RoundOnlyProblem problem;
     final RoundQuality quality;
     final Consumer<List<RoundMatchAssignment>> publish;
@@ -1225,7 +1250,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     return new CompetitionOutcome(schedule, Optional.empty(), null);
   }
 
-  private static RoundSchedulingResult incumbentOrUnresolved(
+  static RoundSchedulingResult incumbentOrUnresolved(
       Incumbent best,
       long startedAt,
       Duration nativeInitialization,

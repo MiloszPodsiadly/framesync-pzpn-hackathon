@@ -17,6 +17,7 @@ import com.framesync.domain.SameRoundHomeConflict;
 import com.framesync.domain.SolverStatus;
 import com.framesync.domain.TelevisionPick;
 import com.framesync.domain.testing.RoundOnlyProblemTestFactory;
+import com.google.ortools.sat.CpSolverStatus;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -305,6 +306,67 @@ class CpSatRoundScheduleSolverTest {
     assertThat(result.assignments()).isEmpty();
     assertThat(result.diagnostics())
         .anySatisfy(message -> assertThat(message).contains("response reserve"));
+  }
+
+  @Test
+  void onlyAnInfeasibleImmediateImprovementCapProvesTheIncumbentOptimal() {
+    int incumbentBreaks = 30;
+
+    assertThat(
+            CpSatRoundScheduleSolver.capProvesCurrentIncumbentOptimal(
+                CpSolverStatus.UNKNOWN, incumbentBreaks - 2, incumbentBreaks))
+        .isFalse();
+    assertThat(
+            CpSatRoundScheduleSolver.capProvesCurrentIncumbentOptimal(
+                CpSolverStatus.INFEASIBLE, incumbentBreaks - 4, incumbentBreaks))
+        .isFalse();
+    assertThat(
+            CpSatRoundScheduleSolver.capProvesCurrentIncumbentOptimal(
+                CpSolverStatus.INFEASIBLE, incumbentBreaks - 2, incumbentBreaks))
+        .isTrue();
+  }
+
+  @Test
+  void retainsAValidatedIncumbentWhenContinuationIsUnknownOrDeadlineIsReached() {
+    List<TeamId> teams = teams(8);
+    RoundOnlyProblem problem =
+        new RoundOnlyProblem(
+            teams,
+            sequence(7),
+            RoundRobinFormat.SINGLE,
+            List.of(),
+            List.of(),
+            3,
+            OptionalInt.empty());
+    List<RoundMatchAssignment> witness = RoundOnlyProblemTestFactory.eightTeamWitness(teams);
+    List<List<RoundMatchAssignment>> publications = new ArrayList<>();
+    var incumbent =
+        new CpSatRoundScheduleSolver.Incumbent(
+            problem, RoundQuality.none(), publications::add, ignored -> {});
+    incumbent.offer(witness);
+
+    RoundSchedulingResult unknown =
+        CpSatRoundScheduleSolver.incumbentOrUnresolved(
+            incumbent,
+            System.nanoTime(),
+            Duration.ZERO,
+            Duration.ZERO,
+            Duration.ZERO,
+            "capped continuation returned UNKNOWN");
+    RoundSchedulingResult deadlineReached =
+        CpSatRoundScheduleSolver.incumbentOrUnresolved(
+            incumbent,
+            System.nanoTime(),
+            Duration.ZERO,
+            Duration.ZERO,
+            Duration.ZERO,
+            "deadline expired after incumbent publication");
+
+    assertThat(publications).containsExactly(witness);
+    assertThat(unknown.status()).isEqualTo(SolverStatus.FEASIBLE);
+    assertThat(unknown.assignments()).containsExactlyElementsOf(witness);
+    assertThat(deadlineReached.status()).isEqualTo(SolverStatus.FEASIBLE);
+    assertThat(deadlineReached.assignments()).containsExactlyElementsOf(witness);
   }
 
   @Test
