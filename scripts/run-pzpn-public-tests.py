@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import random
@@ -393,6 +394,31 @@ def public_preview(results: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def full_quality_passed(results: list[dict[str, Any]], preview: dict[str, Any]) -> bool:
+    base = [result for result in results if result["test"].startswith("base_")]
+    return (
+        len(results) == 45
+        and len(base) == 5
+        and sum(result["status"] == "INFEASIBLE_PROVEN" for result in base) == 2
+        and all(result["passed"] and not result["false_infeasible"] for result in results)
+        and all(
+            result["condition_scores"].get(code) is not None
+            for result in results for code in result["scored"] if code in ACTIVE_POINTS
+        )
+        and preview["maximum_reached"]
+    )
+
+
+def export_paths(cases: list[tuple[str, Path, Path]], directory: Path) -> dict[str, Path]:
+    names = [name for name, _, _ in cases]
+    if any(not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", name) for name in names):
+        raise ValueError("unsafe public test name for result export")
+    if len({name.casefold() for name in names}) != len(names):
+        raise ValueError("duplicate public test name for result export")
+    directory.mkdir(parents=True)
+    return {name: directory / f"result-{name}.json" for name in names}
+
+
 def relabel_probe(source: Path, destination: Path, seed: int = 20261211) -> None:
     instance = json.loads(source.read_text(encoding="utf-8"))
     original_teams = list(instance["teams"])
@@ -445,6 +471,7 @@ def run_case(
     seed: int | None = None,
     bounded_tmp: bool = False,
     bounded_result: bool = False,
+    export_path: Path | None = None,
 ) -> dict[str, Any]:
     if image:
         CONTAINER_SCRATCH.mkdir(parents=True, exist_ok=True)
@@ -494,6 +521,16 @@ def run_case(
         )
         response_status = output_status(output_path) or "MISSING_OR_INVALID"
         output_size = output_path.stat().st_size if output_path.exists() else None
+        exported = None
+        if export_path and response_status != "MISSING_OR_INVALID":
+            raw = output_path.read_bytes()
+            with export_path.open("xb") as file:
+                file.write(raw)
+            exported = {
+                "result_file": export_path.name,
+                "input_sha256": hashlib.sha256(input_path.read_bytes()).hexdigest(),
+                "result_sha256": hashlib.sha256(raw).hexdigest(),
+            }
 
     report = report or {}
     verdict = report.get("verdict", "ERROR")
@@ -508,6 +545,7 @@ def run_case(
     ) and not solver["stdout"] and output_size is not None and output_size <= MAX_OUTPUT_BYTES
     target_ok = solver["wall_ms"] < target_seconds * 1000
     objective_bound = re.search(rb"(?m)^framesync-offline objective_bound=([-0-9.eE+]+)", solver["stderr"])
+    deadline = re.search(rb"(?m)^framesync-offline budget_ms=(\d+) reserve_ms=(\d+)", solver["stderr"])
     publications = re.findall(rb"(?m)^framesync-offline status=\S+ elapsed_ms=([0-9.]+)", solver["stderr"])
     phases = [
         line.decode("ascii")
@@ -515,6 +553,10 @@ def run_case(
     ]
     return {
         "test": test_name,
+        "export": exported,
+        "jvm_budget_millis": budget_millis,
+        "effective_jvm_budget_millis": int(deadline[1]) if deadline else None,
+        "response_reserve_millis": int(deadline[2]) if deadline else None,
         "timeout_seconds": timeout_seconds,
         "target_seconds": target_seconds,
         "verdict": verdict,
@@ -567,6 +609,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stop-after-result", action="store_true", help="force stop after an atomic result appears")
     parser.add_argument("--test", help="run one exact public test name from the selected suite")
     parser.add_argument("--report", type=Path, help="write the public verification report to a fresh path")
+    parser.add_argument("--results-dir", type=Path, help="save original test outputs and a manifest in a fresh directory")
+    parser.add_argument("--require-full-score", action="store_true", help="require the complete 195-point public score")
     parser.add_argument("--suite", default="base", help="official condition code, hard, or all")
     parser.add_argument("--timeout-seconds", type=float, default=10)
     parser.add_argument("--target-seconds", type=float, default=8)
@@ -608,6 +652,21 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--stage-two-target-seconds must be greater than 0 and at most 20")
     if not 0 <= args.relabel_selected <= 10:
         parser.error("--relabel-selected must be between 0 and 10")
+    if args.require_full_score and (args.suite != "all" or args.test):
+        parser.error("--require-full-score requires the full public suite")
+    if args.results_dir and not args.image:
+        parser.error("--results-dir requires a pinned local Docker image")
+    exports = {}
+    image_id = None
+    revision = None
+    if args.results_dir:
+        image_id = subprocess.check_output(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", args.image], text=True, timeout=10,
+        ).strip()
+        revision = subprocess.check_output(
+            ["git", "-C", str(REPOSITORY_ROOT), "rev-parse", "HEAD"], text=True, timeout=10,
+        ).strip()
+        exports = export_paths(cases, args.results_dir)
     results = []
     probes = []
 
@@ -642,6 +701,7 @@ def main(argv: list[str] | None = None) -> int:
             args.seed,
             args.bounded_tmp,
             args.bounded_result,
+            exports.get(test_name),
         )
         result["scored"] = input_data.get("scored", [])
         result["seed"] = args.seed if args.seed is not None else 2027
@@ -716,16 +776,38 @@ def main(argv: list[str] | None = None) -> int:
         },
         "result": "PASS" if all_passed else "FAIL",
     }
-    print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
     preview = public_preview(base_results) if args.suite == "all" and not args.test else None
+    quality_ok = full_quality_passed(base_results, preview) if preview is not None else None
+    if preview is not None:
+        summary["full_quality"] = "PASS" if quality_ok else "FAIL"
+    print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
     if preview:
         print(json.dumps(preview, ensure_ascii=False, sort_keys=True))
+    if args.results_dir:
+        fields = (
+            "test", "status", "verdict", "condition_scores", "wall_ms", "jvm_budget_millis", "passed",
+            "effective_jvm_budget_millis", "response_reserve_millis",
+            "false_infeasible", "memory_peak_bytes", "first_atomic_result_java_ms", "export",
+        )
+        manifest = {
+            "image_id": image_id,
+            "image": args.image,
+            "source_base_commit": revision,
+            "command": ["python", "scripts/run-pzpn-public-tests.py", *(sys.argv[1:] if argv is None else argv)],
+            "summary": summary,
+            "preview": preview,
+            "cases": [{key: result[key] for key in fields} for result in base_results],
+        }
+        with (args.results_dir / "manifest.json").open("x", encoding="utf-8") as file:
+            json.dump(manifest, file, indent=2, ensure_ascii=False)
+            file.write("\n")
+        all_passed = all_passed and all(result["export"] for result in base_results)
     if args.report:
         with args.report.open("x", encoding="utf-8") as file:
             json.dump({"cases": results, "summary": summary, "preview": preview},
                       file, indent=2, ensure_ascii=False)
             file.write("\n")
-    return 0 if all_passed else 1
+    return 0 if all_passed and (not args.require_full_score or quality_ok) else 1
 
 
 if __name__ == "__main__":

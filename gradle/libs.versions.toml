@@ -3,10 +3,6 @@ spring-boot = "4.2.0"
 spotless = "8.10.4"
 google-java-format = "1.36.1"
 ortools = "9.15.6755"
-flyway = "13.12.2"
-postgresql = "42.7.15"
-testcontainers = "2.0.5"
 
 [plugins]
-spring-boot = { id = "org.springframework.boot", version.ref = "spring-boot" }
 spotless = { id = "com.diffplug.spotless", version.ref = "spotless" }
