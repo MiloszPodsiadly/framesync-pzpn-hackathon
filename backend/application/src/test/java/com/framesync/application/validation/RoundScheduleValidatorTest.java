@@ -7,12 +7,16 @@ import com.framesync.application.port.out.RoundScheduleDeadline;
 import com.framesync.domain.Ids.TeamId;
 import com.framesync.domain.RoundMatchAssignment;
 import com.framesync.domain.RoundOnlyProblem;
+import com.framesync.domain.RoundRepairContext;
+import com.framesync.domain.RoundRobinFormat;
 import com.framesync.domain.SameRoundHomeConflict;
 import com.framesync.domain.TelevisionPick;
 import com.framesync.domain.testing.RoundOnlyProblemTestFactory;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.OptionalInt;
 import org.junit.jupiter.api.Test;
 
 class RoundScheduleValidatorTest {
@@ -46,6 +50,39 @@ class RoundScheduleValidatorTest {
         validator.validate(problem, RoundOnlyProblemTestFactory.eightTeamWitness(teams));
 
     assertThat(report.violations()).isEmpty();
+  }
+
+  @Test
+  void preservesEveryPlayedMatchWithItsOriginalOrientation() {
+    List<TeamId> teams = List.of(teamId("A"), teamId("B"), teamId("C"), teamId("D"));
+    List<RoundMatchAssignment> previous =
+        List.of(
+            new RoundMatchAssignment(teams.get(0), teams.get(1), 1),
+            new RoundMatchAssignment(teams.get(2), teams.get(3), 1),
+            new RoundMatchAssignment(teams.get(0), teams.get(2), 2),
+            new RoundMatchAssignment(teams.get(1), teams.get(3), 2),
+            new RoundMatchAssignment(teams.get(0), teams.get(3), 3),
+            new RoundMatchAssignment(teams.get(1), teams.get(2), 3));
+    RoundOnlyProblem problem =
+        new RoundOnlyProblem(
+            teams,
+            List.of(1, 2, 3),
+            RoundRobinFormat.SINGLE,
+            List.of(),
+            List.of(),
+            3,
+            OptionalInt.empty(),
+            false,
+            false,
+            List.of(),
+            Optional.of(new RoundRepairContext(1, previous)));
+
+    assertThat(validator.validate(problem, previous).violations()).isEmpty();
+    List<RoundMatchAssignment> changedPrefix =
+        replace(previous, previous.getFirst(), reverse(previous.getFirst()));
+
+    assertThat(validator.validate(problem, changedPrefix).violations())
+        .anyMatch(violation -> violation.startsWith("PLAYED_PREFIX:"));
   }
 
   @Test
@@ -211,5 +248,9 @@ class RoundScheduleValidatorTest {
 
   private static TeamId team(List<TeamId> teams, int number) {
     return RoundOnlyProblemTestFactory.teamNumber(teams, number);
+  }
+
+  private static TeamId teamId(String value) {
+    return new TeamId("team-" + value);
   }
 }

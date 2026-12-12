@@ -18,7 +18,33 @@ public record RoundOnlyProblem(
     OptionalInt firstHalfRoundCount,
     boolean allowByes,
     boolean mirrored,
-    List<RoundRestriction> restrictions) {
+    List<RoundRestriction> restrictions,
+    java.util.Optional<RoundRepairContext> repairContext) {
+  public RoundOnlyProblem(
+      List<TeamId> teamIds,
+      List<Integer> roundNumbers,
+      RoundRobinFormat format,
+      List<TelevisionPick> televisionPicks,
+      List<SameRoundHomeConflict> sameRoundHomeConflicts,
+      int maximumHomeAwayStreak,
+      OptionalInt firstHalfRoundCount,
+      boolean allowByes,
+      boolean mirrored,
+      List<RoundRestriction> restrictions) {
+    this(
+        teamIds,
+        roundNumbers,
+        format,
+        televisionPicks,
+        sameRoundHomeConflicts,
+        maximumHomeAwayStreak,
+        firstHalfRoundCount,
+        allowByes,
+        mirrored,
+        restrictions,
+        java.util.Optional.empty());
+  }
+
   public RoundOnlyProblem(
       List<TeamId> teamIds,
       List<Integer> roundNumbers,
@@ -37,7 +63,8 @@ public record RoundOnlyProblem(
         firstHalfRoundCount,
         false,
         false,
-        List.of());
+        List.of(),
+        java.util.Optional.empty());
   }
 
   public int roundsPerLeg() {
@@ -51,6 +78,7 @@ public record RoundOnlyProblem(
     Objects.requireNonNull(televisionPicks, "televisionPicks");
     Objects.requireNonNull(sameRoundHomeConflicts, "sameRoundHomeConflicts");
     Objects.requireNonNull(firstHalfRoundCount, "firstHalfRoundCount");
+    Objects.requireNonNull(repairContext, "repairContext");
     teamIds = List.copyOf(teamIds);
     roundNumbers = List.copyOf(roundNumbers);
     televisionPicks = List.copyOf(televisionPicks);
@@ -165,5 +193,19 @@ public record RoundOnlyProblem(
         throw new IllegalArgumentException("First-half round count must split the round list");
       }
     }
+    repairContext.ifPresent(
+        context -> {
+          if (context.playedRounds() >= expectedRounds) {
+            throw new IllegalArgumentException("A repair must leave at least one unplayed round");
+          }
+          for (RoundMatchAssignment assignment : context.previousAssignments()) {
+            if (!knownTeams.contains(assignment.homeTeamId())
+                || !knownTeams.contains(assignment.awayTeamId())
+                || !uniqueRounds.contains(assignment.roundNumber())) {
+              throw new IllegalArgumentException(
+                  "Previous assignments reference an unknown team or round");
+            }
+          }
+        });
   }
 }

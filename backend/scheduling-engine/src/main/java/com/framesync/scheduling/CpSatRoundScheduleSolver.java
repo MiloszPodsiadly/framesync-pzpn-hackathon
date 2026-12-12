@@ -3,6 +3,7 @@ package com.framesync.scheduling;
 import com.framesync.application.port.out.RoundScheduleDeadline;
 import com.framesync.application.port.out.RoundScheduleSolver;
 import com.framesync.application.validation.RoundQualityEvaluator;
+import com.framesync.application.validation.RoundRepairEvaluator;
 import com.framesync.application.validation.RoundScheduleValidator;
 import com.framesync.domain.RoundMatchAssignment;
 import com.framesync.domain.RoundOnlyProblem;
@@ -17,13 +18,28 @@ import com.google.ortools.sat.CpSolver;
 import com.google.ortools.sat.CpSolverSolutionCallback;
 import com.google.ortools.sat.CpSolverStatus;
 import java.time.Duration;
+import java.util.BitSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /** Complete CP-SAT formulation for round-only single and double round-robin problems. */
 public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
   private final SolverOptions options;
+
+  private enum ShortBreakPolicy {
+    LEGACY,
+    CONTINUOUS,
+    ADAPTIVE,
+    QUARTERS,
+    PROBE_MINIMIZE;
+
+    boolean quarterStart() {
+      return this == QUARTERS || this == PROBE_MINIMIZE;
+    }
+  }
 
   public CpSatRoundScheduleSolver(SolverOptions options) {
     this.options = options;
@@ -90,29 +106,54 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     long modelBuildStartedAt = System.nanoTime();
     Duration orientationSearch = Duration.ZERO;
     Incumbent best = new Incumbent(problem, quality, onIncumbent, searchTrace);
-    boolean largeBreakOptimization =
-        quality.minimizeBreaks()
-            && !quality.avoidBoundaryBreaks()
-            && quality.teamBreakLimit().isEmpty()
-            && !quality.balanceLegHalves()
+    boolean largeEvenBreakOptimization =
+        RoundObjective.breaksOnly(quality)
             && !explainConflict
             && problem.teamIds().size() >= 12
-            && problem.teamIds().size() % 2 == 0
-            && problem.format() == RoundRobinFormat.SINGLE;
+            && problem.teamIds().size() % 2 == 0;
+    boolean largeBreakOptimization =
+        largeEvenBreakOptimization && problem.format() == RoundRobinFormat.SINGLE;
+    boolean mirroredBreakOptimization = largeEvenBreakOptimization && problem.mirrored();
+    ShortBreakPolicy policy = shortBreakPolicy(largeBreakOptimization, problem.teamIds().size());
+    boolean focused = policy != ShortBreakPolicy.LEGACY;
+    int patternCandidates = 0;
     RoundModel model;
     try {
       ensureDeadline(deadline, "before model construction");
-      if (problem.teamIds().size() >= 12
+      if (focused) {
+        orientationSearch = orientationSearch.plus(searchCompactCircles(problem, deadline, best));
+      } else if (problem.teamIds().size() >= 12
           && options.maxSolveTime().compareTo(Duration.ofSeconds(1)) >= 0) {
-        for (CircleRounds candidate : CircleRounds.candidates(problem, options.randomSeed())) {
+        List<CircleRounds> candidates = CircleRounds.candidates(problem, options.randomSeed());
+        if (candidates.isEmpty() && mirroredBreakOptimization) {
+          long fittingStarted = System.nanoTime();
+          Duration budget = share(deadline, 16, Duration.ofMillis(450));
+          candidates =
+              CircleRounds.fitTelevision(
+                      problem,
+                      options.randomSeed(),
+                      budget,
+                      () -> ensureDeadline(deadline, "fitting TV rounds to a circle"))
+                  .stream()
+                  .toList();
+          long fittingNanos = System.nanoTime() - fittingStarted;
+          orientationSearch = orientationSearch.plusNanos(fittingNanos);
+          best.trace.accept(
+              "phase=circle-fit phase_ms="
+                  + fittingNanos / 1_000_000
+                  + " candidates="
+                  + candidates.size());
+        }
+        for (CircleRounds candidate : candidates) {
           RoundModel orientation =
               new RoundModel(
                   problem,
                   () -> ensureDeadline(deadline, "during circle model construction"),
-                  candidate,
+                  (round, first, second) -> candidate.round(first, second) == round,
                   false);
           if (quality.active()) {
             RoundObjective.add(orientation, problem, quality);
+            orientation.hint(hintFor(problem, best));
           }
           Duration candidateBudget =
               deadline.searchBudget(
@@ -144,7 +185,11 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
           }
         }
       }
-      if (largeBreakOptimization) {
+      if (quality.minimizeChanges()) {
+        orientationSearch =
+            orientationSearch.plus(searchRepairNeighborhoods(problem, deadline, best));
+      }
+      if (largeBreakOptimization || (focused && mirroredBreakOptimization)) {
         if (best.matches.isEmpty()) {
           RoundModel firstFeasible =
               new RoundModel(
@@ -163,6 +208,15 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
             orientationSearch = orientationSearch.plusNanos(System.nanoTime() - firstStarted);
           }
         }
+      }
+      if (focused && policy != ShortBreakPolicy.CONTINUOUS) {
+        var patternSearch = searchDiversePatterns(problem, deadline, best, policy);
+        orientationSearch = orientationSearch.plus(patternSearch.spent());
+        patternCandidates = patternSearch.candidates();
+      } else if (!focused && mirroredBreakOptimization) {
+        orientationSearch = orientationSearch.plus(searchPatternFixtures(problem, deadline, best));
+      }
+      if (largeBreakOptimization && !focused) {
         for (int parity = 0; parity < 2; parity++) {
           RoundModel patternModel =
               new RoundModel(
@@ -233,8 +287,12 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
               null,
               explainConflict);
       if (quality.active()) {
-        RoundObjective.add(model, problem, quality);
-        model.hint(best.matches);
+        if (focused) {
+          RoundObjective.addEvenBreaks(model, problem, null);
+        } else {
+          RoundObjective.add(model, problem, quality);
+        }
+        model.hint(hintFor(problem, best));
       }
       ensureDeadline(deadline, "after model construction");
     } catch (DeadlineExpiredDuringModelBuild exception) {
@@ -262,8 +320,26 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
               "End-to-end deadline reached the response reserve before search"));
     }
     boolean splitSearch =
-        largeBreakOptimization && searchBudget.compareTo(Duration.ofSeconds(8)) > 0;
+        !focused && largeBreakOptimization && searchBudget.compareTo(Duration.ofSeconds(8)) > 0;
+    boolean interleave =
+        focused
+            && policy != ShortBreakPolicy.CONTINUOUS
+            && (policy.quarterStart() || patternCandidates > 1)
+            && searchBudget.compareTo(Duration.ofSeconds(5)) > 0;
+    boolean tryBreakNeighborhoods =
+        !focused
+            && (largeBreakOptimization || mirroredBreakOptimization)
+            && searchBudget.compareTo(Duration.ofSeconds(8)) > 0;
+    Duration localBudget = tryBreakNeighborhoods ? Duration.ofMillis(950) : Duration.ZERO;
     Duration initialBudget = splitSearch ? searchBudget.dividedBy(3) : searchBudget;
+    if (interleave) {
+      initialBudget =
+          policy.quarterStart()
+              ? searchBudget.dividedBy(4)
+              : searchBudget.multipliedBy(2).dividedBy(3);
+    } else if (!focused && mirroredBreakOptimization) {
+      initialBudget = initialBudget.minus(localBudget);
+    }
     if (best.finished()) {
       return outcome(
           incumbentOrUnresolved(
@@ -282,6 +358,52 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         quality.active() && SolverStatusMapper.from(cpStatus).hasSolution()
             ? solver.bestObjectiveBound()
             : null;
+    if (tryBreakNeighborhoods && cpStatus == CpSolverStatus.FEASIBLE && !best.finished()) {
+      improveBreakNeighborhoods(problem, quality, deadline, best, localBudget);
+    }
+    if (interleave
+        && cpStatus != CpSolverStatus.OPTIMAL
+        && cpStatus != CpSolverStatus.INFEASIBLE
+        && !best.finished()) {
+      if (policy == ShortBreakPolicy.PROBE_MINIMIZE) {
+        repairBeforeRestart(problem, deadline, best, searchStartedAt, searchBudget);
+      } else if (!best.matches.isEmpty()) {
+        Duration compactLimit =
+            policy == ShortBreakPolicy.QUARTERS
+                ? searchBudget.dividedBy(4)
+                : Duration.ofMillis(500);
+        Integer strictCeiling =
+            policy == ShortBreakPolicy.QUARTERS ? null : best.score.breaks() - 2;
+        optimizeFixedFixtures(
+            problem, deadline, best, best.matches, true, strictCeiling, compactLimit);
+        if (!best.finished()) {
+          Duration neighborhoodLimit =
+              policy == ShortBreakPolicy.QUARTERS
+                  ? searchBudget.dividedBy(4)
+                  : Duration.ofMillis(1450);
+          improveFocusedNeighborhoods(problem, deadline, best, neighborhoodLimit);
+        }
+      }
+      Duration remaining = searchBudget.minusNanos(System.nanoTime() - searchStartedAt);
+      Duration continuationBudget = available(deadline, remaining);
+      if (!continuationBudget.isZero() && !best.finished()) {
+        model.model.clearHints();
+        model.hint(best.matches);
+        solver = newSolver(options.workerCount(), continuationBudget);
+        if (best.matches.isEmpty() || policy.quarterStart()) {
+          solver.getParameters().setRandomSeed(options.randomSeed() + 1);
+        }
+        long continuationStarted = System.nanoTime();
+        cpStatus = solveModel(model, solver, best);
+        tracePhase("full-restart", continuationStarted, cpStatus, best);
+        if (SolverStatusMapper.from(cpStatus).hasSolution()) {
+          bound =
+              bound == null
+                  ? solver.bestObjectiveBound()
+                  : Math.max(bound, solver.bestObjectiveBound());
+        }
+      }
+    }
     if (splitSearch
         && cpStatus != CpSolverStatus.OPTIMAL
         && cpStatus != CpSolverStatus.INFEASIBLE
@@ -295,7 +417,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         bound = (double) best.score.breaks();
       } else if (!finalBudget.isZero()) {
         model.model.clearHints();
-        model.hint(best.matches);
+        model.hint(hintFor(problem, best));
         solver = newSolver(options.workerCount(), finalBudget);
         solver.getParameters().setRandomSeed(options.randomSeed() + 1);
         long continuationStarted = System.nanoTime();
@@ -348,14 +470,468 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         bound);
   }
 
+  private ShortBreakPolicy shortBreakPolicy(boolean single, int teams) {
+    if (!options.shortBreakPortfolio() || teams < 18 || !single) {
+      return ShortBreakPolicy.LEGACY;
+    }
+    return switch (System.getProperty("framesync.solver.shortBreakPolicy", "auto")) {
+      case "legacy" -> ShortBreakPolicy.LEGACY;
+      case "continuous" -> ShortBreakPolicy.CONTINUOUS;
+      case "adaptive" -> ShortBreakPolicy.ADAPTIVE;
+      case "quarters" -> ShortBreakPolicy.QUARTERS;
+      default -> teams >= 22 ? ShortBreakPolicy.PROBE_MINIMIZE : ShortBreakPolicy.ADAPTIVE;
+    };
+  }
+
+  private Duration searchCompactCircles(
+      RoundOnlyProblem problem, RoundScheduleDeadline deadline, Incumbent best) {
+    long started = System.nanoTime();
+    Duration allowance = share(deadline, 8, Duration.ofMillis(1550));
+    var circles =
+        CircleRounds.candidates(
+            problem,
+            options.randomSeed(),
+            () -> ensureDeadline(deadline, "finding circle fixtures"));
+    for (var circle : circles) {
+      Duration left = available(deadline, allowance.minusNanos(System.nanoTime() - started));
+      if (best.finished() || left.compareTo(Duration.ofMillis(150)) < 0) {
+        break;
+      }
+      Duration slice = left.compareTo(Duration.ofMillis(350)) > 0 ? Duration.ofMillis(350) : left;
+      optimizeFixedFixtures(problem, deadline, best, circle.fixtures(problem), false, null, slice);
+    }
+    if (best.matches.isEmpty()) {
+      Duration left = available(deadline, allowance.minusNanos(System.nanoTime() - started));
+      if (left.compareTo(Duration.ofMillis(300)) >= 0) {
+        Duration fittingBudget = left.dividedBy(2);
+        if (fittingBudget.compareTo(Duration.ofMillis(430)) > 0) {
+          fittingBudget = Duration.ofMillis(430);
+        }
+        long fitStarted = System.nanoTime();
+        var fitted =
+            CircleRounds.fitTelevision(
+                problem,
+                options.randomSeed(),
+                fittingBudget,
+                () -> ensureDeadline(deadline, "fitting TV rounds to a circle"));
+        best.trace.accept(
+            "phase=circle-fit phase_ms="
+                + (System.nanoTime() - fitStarted) / 1_000_000
+                + " candidates="
+                + (fitted.isPresent() ? 1 : 0));
+        if (fitted.isPresent()) {
+          Duration slice = available(deadline, allowance.minusNanos(System.nanoTime() - started));
+          if (slice.compareTo(Duration.ofMillis(550)) > 0) {
+            slice = Duration.ofMillis(550);
+          }
+          CircleRounds candidate = fitted.orElseThrow();
+          optimizeFixedFixtures(
+              problem, deadline, best, candidate.fixtures(problem), false, null, slice);
+          Duration unused = available(deadline, allowance.minusNanos(System.nanoTime() - started));
+          if (best.matches.isEmpty() && unused.compareTo(Duration.ofMillis(200)) > 0) {
+            candidate
+                .exchangeFreeRounds(problem, options.randomSeed())
+                .ifPresent(
+                    varied ->
+                        optimizeFixedFixtures(
+                            problem,
+                            deadline,
+                            best,
+                            varied.fixtures(problem),
+                            false,
+                            null,
+                            unused));
+          }
+        }
+      }
+    }
+    return Duration.ofNanos(System.nanoTime() - started);
+  }
+
+  private void optimizeFixedFixtures(
+      RoundOnlyProblem problem,
+      RoundScheduleDeadline deadline,
+      Incumbent best,
+      List<RoundMatchAssignment> fixtures,
+      boolean hint,
+      Integer ceiling,
+      Duration allowance) {
+    if (allowance.compareTo(Duration.ofMillis(100)) < 0) {
+      return;
+    }
+    long started = System.nanoTime();
+    int before = best.score == null ? Integer.MAX_VALUE : best.score.breaks();
+    Optional<FixedFixtureOrientationOptimizer> compiled;
+    try {
+      compiled =
+          FixedFixtureOrientationOptimizer.build(
+              problem,
+              fixtures,
+              hint,
+              ceiling,
+              () -> ensureDeadline(deadline, "building a fixed-fixture orientation model"));
+    } catch (DeadlineExpiredDuringModelBuild ignored) {
+      return;
+    }
+    long built = System.nanoTime();
+    if (compiled.isEmpty()) {
+      return;
+    }
+    Duration budget = available(deadline, allowance.minusNanos(built - started));
+    if (budget.isZero()) {
+      return;
+    }
+    var orientation = compiled.orElseThrow();
+    var solver = newSolver(1, budget);
+    long[] first = {-1};
+    var callback =
+        new CpSolverSolutionCallback() {
+          @Override
+          public void onSolutionCallback() {
+            if (first[0] < 0) {
+              first[0] = (System.nanoTime() - started) / 1_000_000;
+            }
+            best.offer(orientation.assignments(this::booleanValue));
+            if (best.finished()) {
+              stopSearch();
+            }
+          }
+        };
+    CpSolverStatus status;
+    try {
+      status = solver.solve(orientation.model, callback);
+    } finally {
+      callback.delete();
+    }
+    if (SolverStatusMapper.from(status).hasSolution()) {
+      best.offer(orientation.assignments(solver::booleanValue));
+    }
+    best.trace.accept(
+        "phase=fixed-orientation phase_ms="
+            + (System.nanoTime() - started) / 1_000_000
+            + " status="
+            + status
+            + " breaks="
+            + (best.score == null ? "-" : best.score.breaks())
+            + " build_ms="
+            + (built - started) / 1_000_000
+            + " first_ms="
+            + first[0]
+            + " improved="
+            + (best.score != null && best.score.breaks() < before ? 1 : 0));
+  }
+
+  private record PatternSearch(Duration spent, int candidates) {}
+
+  private PatternSearch searchDiversePatterns(
+      RoundOnlyProblem problem,
+      RoundScheduleDeadline deadline,
+      Incumbent best,
+      ShortBreakPolicy policy) {
+    long started = System.nanoTime();
+    boolean brief = policy.quarterStart();
+    Duration generationAllowance =
+        brief
+            ? share(deadline, 10, Duration.ofMillis(1200))
+            : share(deadline, 5, Duration.ofMillis(2500));
+    if (generationAllowance.compareTo(Duration.ofMillis(400)) < 0 || best.finished()) {
+      return new PatternSearch(Duration.ZERO, 0);
+    }
+    int lower = best.minimumBreaks;
+    int ceiling = lower + Math.max(8, problem.teamIds().size() / 2);
+    if (best.score != null) {
+      ceiling = Math.min(ceiling, best.score.breaks() - 2);
+    }
+    int candidateCount = 0;
+    try {
+      var candidates =
+          AlternatingPatterns.nearMinimum(
+              problem,
+              ceiling,
+              options.randomSeed(),
+              () -> {
+                ensureDeadline(deadline, "generating diverse venue patterns");
+                if (System.nanoTime() - started > generationAllowance.dividedBy(2).toNanos()) {
+                  throw new DeadlineExpiredDuringModelBuild("Pattern construction slice expired");
+                }
+              });
+      candidateCount = candidates.size();
+      best.trace.accept(
+          "phase=pattern-filter phase_ms="
+              + (System.nanoTime() - started) / 1_000_000
+              + " candidates="
+              + candidates.size());
+      if (candidates.isEmpty()) {
+        return new PatternSearch(Duration.ofNanos(System.nanoTime() - started), 0);
+      }
+      int teams = problem.teamIds().size();
+      boolean smallCandidatePool = !brief && candidates.size() <= teams * teams / 4;
+      Duration allowance =
+          smallCandidatePool
+              ? share(deadline, 4, Duration.ofMillis(3500)).plusNanos(System.nanoTime() - started)
+              : generationAllowance;
+      int slowMissLimit = smallCandidatePool ? 4 : 2;
+      int tightBreaks = candidates.getFirst().breaks();
+      var wider =
+          candidates.stream().filter(candidate -> candidate.breaks() > tightBreaks).findFirst();
+      int next = 0;
+      int slowMisses = 0;
+      boolean widened = false;
+      int maxAttempts = brief ? Math.min(2, candidates.size()) : 18;
+      for (int attempt = 0; attempt < maxAttempts && next < candidates.size(); attempt++) {
+        AlternatingPatterns.Candidate candidate;
+        if (brief && attempt == 1) {
+          candidate = wider.orElse(candidates.get(candidates.size() / 2));
+        } else if (slowMisses >= slowMissLimit) {
+          if (widened || wider.isEmpty()) {
+            break;
+          }
+          candidate = wider.orElseThrow();
+          widened = true;
+        } else {
+          candidate = candidates.get(next++);
+          if (widened && wider.orElseThrow() == candidate) {
+            continue;
+          }
+        }
+        if (best.finished() || (best.score != null && candidate.breaks() >= best.score.breaks())) {
+          break;
+        }
+        long phaseStarted = System.nanoTime();
+        Duration left = available(deadline, allowance.minusNanos(phaseStarted - started));
+        if (left.compareTo(Duration.ofMillis(150)) < 0) {
+          break;
+        }
+        RoundModel model =
+            new RoundModel(
+                problem,
+                () -> ensureDeadline(deadline, "building diverse pattern fixtures"),
+                null,
+                false);
+        AlternatingPatterns.constrain(model, candidate);
+        Duration budget = available(deadline, left.minusNanos(System.nanoTime() - phaseStarted));
+        if (budget.compareTo(Duration.ofMillis(450)) > 0) {
+          budget = Duration.ofMillis(450);
+        }
+        if (!budget.isZero()) {
+          var solver = newSolver(options.workerCount(), budget);
+          CpSolverStatus status = solveModel(model, solver, best);
+          tracePhase("pattern-fixtures-" + candidate.breaks(), phaseStarted, status, best);
+          slowMisses = status == CpSolverStatus.UNKNOWN ? slowMisses + 1 : 0;
+        }
+      }
+    } catch (DeadlineExpiredDuringModelBuild ignored) {
+      // Speculative pattern construction must leave the complete search available.
+    }
+    return new PatternSearch(Duration.ofNanos(System.nanoTime() - started), candidateCount);
+  }
+
+  private void improveFocusedNeighborhoods(
+      RoundOnlyProblem problem,
+      RoundScheduleDeadline deadline,
+      Incumbent best,
+      Duration workBudget) {
+    long started = System.nanoTime();
+    int width = 4;
+    for (int attempt = 0; attempt < 3 && !best.finished(); attempt++) {
+      long phaseStarted = System.nanoTime();
+      Duration left = available(deadline, workBudget.minusNanos(phaseStarted - started));
+      if (left.compareTo(Duration.ofMillis(250)) < 0) {
+        break;
+      }
+      int before = best.score.breaks();
+      boolean teamFocused = attempt % 2 == 1;
+      var neighborhood =
+          BreakNeighborhood.around(problem, best.matches, width, attempt, teamFocused);
+      try {
+        var local =
+            new RoundModel(
+                problem,
+                () -> ensureDeadline(deadline, "building a focused break neighborhood"),
+                neighborhood,
+                false);
+        if (attempt == 0) {
+          local.retainOrientationsOutside(neighborhood, best.matches);
+        }
+        RoundObjective.addEvenBreaks(local, problem, before - 2);
+        local.hint(best.matches);
+        Duration budget = available(deadline, left.minusNanos(System.nanoTime() - phaseStarted));
+        if (budget.compareTo(Duration.ofMillis(810)) > 0) {
+          budget = Duration.ofMillis(810);
+        }
+        if (!budget.isZero()) {
+          var solver = newSolver(options.workerCount(), budget);
+          tracePhase(
+              "break-neighborhood-" + width, phaseStarted, solveModel(local, solver, best), best);
+        }
+      } catch (DeadlineExpiredDuringModelBuild ignored) {
+        break;
+      }
+      if (best.score.breaks() == before) {
+        width = Math.min(width + 2, problem.roundsPerLeg());
+      }
+    }
+  }
+
+  private void repairBeforeRestart(
+      RoundOnlyProblem problem,
+      RoundScheduleDeadline deadline,
+      Incumbent best,
+      long searchStarted,
+      Duration searchBudget) {
+    long started = System.nanoTime();
+    Duration remaining = available(deadline, searchBudget.minusNanos(started - searchStarted));
+    Duration repair =
+        BreakRepairProgress.localBudget(searchBudget, remaining, !best.matches.isEmpty());
+    if (repair.isZero()) {
+      return;
+    }
+    Duration probe = repair.compareTo(Duration.ofMillis(500)) < 0 ? repair : Duration.ofMillis(500);
+    optimizeFixedFixtures(
+        problem, deadline, best, best.matches, true, best.score.breaks() - 2, probe);
+
+    var progress = new BreakRepairProgress();
+    Set<BitSet> unproductive = new HashSet<>();
+    long stop = started + repair.toNanos();
+    for (int rank = 0; rank < problem.roundsPerLeg() && !best.finished(); rank++) {
+      long phaseStarted = System.nanoTime();
+      Duration slice =
+          progress.nextSlice(available(deadline, Duration.ofNanos(stop - phaseStarted)));
+      if (slice.isZero()) {
+        break;
+      }
+      var neighborhood =
+          BreakNeighborhood.around(
+              problem, best.matches, progress.width(), rank, progress.teamFocused());
+      if (unproductive.contains(neighborhood.rounds())) {
+        continue;
+      }
+      boolean improved =
+          searchRepairSlice(
+              problem,
+              deadline,
+              best,
+              neighborhood,
+              progress.firstAttempt(),
+              phaseStarted,
+              phaseStarted + slice.toNanos());
+      progress.record(improved);
+      if (improved) {
+        unproductive.clear();
+      } else {
+        unproductive.add(neighborhood.rounds());
+      }
+    }
+  }
+
+  private boolean searchRepairSlice(
+      RoundOnlyProblem problem,
+      RoundScheduleDeadline deadline,
+      Incumbent best,
+      BreakNeighborhood neighborhood,
+      boolean retainOrientations,
+      long started,
+      long stop) {
+    String phase = "break-neighborhood-" + neighborhood.rounds().cardinality();
+    int before = best.score.breaks();
+    try {
+      var local =
+          new RoundModel(
+              problem,
+              () -> {
+                if (System.nanoTime() - stop >= 0) {
+                  throw new DeadlineExpiredDuringModelBuild("Focused break repair slice expired");
+                }
+                ensureDeadline(deadline, "building a focused break repair");
+              },
+              neighborhood,
+              false);
+      if (retainOrientations) {
+        local.retainOrientationsOutside(neighborhood, best.matches);
+      }
+      var breaks = RoundObjective.addEvenBreaks(local, problem, before - 2);
+      local.hint(best.matches);
+      Duration budget = available(deadline, Duration.ofNanos(stop - System.nanoTime()));
+      if (budget.isZero()) {
+        return false;
+      }
+      var status = solveModel(local, newSolver(options.workerCount(), budget), best);
+      tracePhase(phase, started, status, best);
+      long refineStarted = System.nanoTime();
+      if (best.score.breaks() < before
+          && !best.finished()
+          && refineStarted - started < Duration.ofMillis(220).toNanos()
+          && stop - refineStarted >= Duration.ofMillis(120).toNanos()) {
+        local.model.addLessOrEqual(breaks, best.score.breaks());
+        local.model.minimize(breaks);
+        local.model.clearHints();
+        local.hint(best.matches);
+        long refinementStop = Math.min(stop, refineStarted + Duration.ofMillis(250).toNanos());
+        Duration refinement =
+            available(deadline, Duration.ofNanos(refinementStop - System.nanoTime()));
+        if (refinement.isPositive()) {
+          tracePhase(
+              phase,
+              refineStarted,
+              solveModel(local, newSolver(options.workerCount(), refinement), best),
+              best);
+        }
+      }
+    } catch (DeadlineExpiredDuringModelBuild ignored) {
+      tracePhase(phase, started, CpSolverStatus.UNKNOWN, best);
+    }
+    return best.score.breaks() < before;
+  }
+
+  private Duration searchRepairNeighborhoods(
+      RoundOnlyProblem problem, RoundScheduleDeadline deadline, Incumbent best) {
+    long started = System.nanoTime();
+    int number = 0;
+    for (Set<RoundMatchAssignment> movable : RepairNeighborhoods.candidates(problem)) {
+      if (best.finished() || deadline.isExpired()) {
+        break;
+      }
+      number++;
+      RoundModel neighborhood =
+          new RoundModel(
+              problem,
+              () -> ensureDeadline(deadline, "building a repair neighborhood"),
+              null,
+              false);
+      neighborhood.constrainRepairNeighborhood(problem, movable);
+      RoundObjective.add(neighborhood, problem, best.quality);
+      neighborhood.hint(hintFor(problem, best));
+      long budgetMillis = problem.teamIds().size() >= 25 ? (number <= 2 ? 600 : 1_400) : 250;
+      Duration budget = deadline.searchBudget(Duration.ofMillis(budgetMillis));
+      if (budget.isZero()) {
+        break;
+      }
+      long searchStarted = System.nanoTime();
+      CpSolverStatus status =
+          solveModel(neighborhood, newSolver(options.workerCount(), budget), best);
+      tracePhase("repair-neighborhood-" + number, searchStarted, status, best);
+    }
+    return Duration.ofNanos(System.nanoTime() - started);
+  }
+
   private Duration searchPatternFixtures(
       RoundOnlyProblem problem, RoundScheduleDeadline deadline, Incumbent best) {
-    Duration allowance = share(deadline, 3, Duration.ofSeconds(18));
+    Duration allowance =
+        problem.mirrored()
+            ? share(deadline, 6, Duration.ofMillis(1600))
+            : share(deadline, 3, Duration.ofSeconds(18));
     if (allowance.compareTo(Duration.ofMillis(750)) < 0) {
       return Duration.ZERO;
     }
     long started = System.nanoTime();
-    int ceiling = problem.teamIds().size();
+    int extraBreakAllowance = Math.max(2, problem.teamIds().size() / 4);
+    int ceiling =
+        problem.mirrored()
+            ? 3 * problem.teamIds().size()
+            : problem.teamIds().size() + extraBreakAllowance;
+    if (best.score != null) {
+      ceiling = Math.min(ceiling, best.score.breaks() - 1);
+    }
     var candidates =
         AlternatingPatterns.nearMinimum(
             problem, ceiling, () -> ensureDeadline(deadline, "generating venue patterns"));
@@ -414,6 +990,8 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         return false;
       }
       int before = best.score.breaks();
+      // Every adjacent pair of full rounds contributes an even number of breaks. The two
+      // home sets have the same size, so the number of teams changing venue is also even.
       int ceiling = attempt == 0 ? Math.max(lowerBound, before - 4) : before - 2;
       CpSolverStatus repairStatus =
           solveBreakCap(problem, quality, deadline, best, ceiling, budget, attempt);
@@ -422,6 +1000,57 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       }
     }
     return best.finished();
+  }
+
+  private void improveBreakNeighborhoods(
+      RoundOnlyProblem problem,
+      RoundQuality quality,
+      RoundScheduleDeadline deadline,
+      Incumbent best,
+      Duration workBudget) {
+    if (best.score == null) {
+      return;
+    }
+    long started = System.nanoTime();
+    int width = 2;
+    for (int attempt = 0; attempt < 3 && !best.finished(); attempt++) {
+      Duration left = available(deadline, workBudget.minusNanos(System.nanoTime() - started));
+      if (left.compareTo(Duration.ofMillis(180)) < 0) {
+        return;
+      }
+      Duration slice = left.compareTo(Duration.ofMillis(340)) < 0 ? left : Duration.ofMillis(340);
+      long phaseStarted = System.nanoTime();
+      int before = best.score.breaks();
+      BreakNeighborhood neighborhood =
+          BreakNeighborhood.around(problem, best.matches, width, attempt);
+      String phase = "break-neighborhood-" + width;
+      try {
+        RoundModel local =
+            new RoundModel(
+                problem,
+                () -> ensureDeadline(deadline, "building a break neighborhood"),
+                neighborhood,
+                false);
+        if (width == 2) {
+          local.retainOrientationsOutside(neighborhood, best.matches);
+        }
+        RoundObjective.add(local, problem, quality, before - 2);
+        local.hint(best.matches);
+        Duration budget = available(deadline, slice.minusNanos(System.nanoTime() - phaseStarted));
+        if (!budget.isZero()) {
+          CpSolver solver = newSolver(width == 2 ? 1 : options.workerCount(), budget);
+          solver.getParameters().setRandomSeed(options.randomSeed() + attempt);
+          CpSolverStatus status = solveModel(local, solver, best);
+          tracePhase(phase, phaseStarted, status, best);
+        }
+      } catch (DeadlineExpiredDuringModelBuild exception) {
+        tracePhase(phase, phaseStarted, CpSolverStatus.UNKNOWN, best);
+        return;
+      }
+      if (best.score.breaks() == before) {
+        width += 2;
+      }
+    }
   }
 
   private CpSolverStatus solveBreakCap(
@@ -433,14 +1062,20 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       Duration budget,
       int seedOffset) {
     long started = System.nanoTime();
-    RoundModel capped =
-        new RoundModel(
-            problem,
-            () -> ensureDeadline(deadline, "building the break-bounded model"),
-            null,
-            false);
-    RoundObjective.add(capped, problem, quality, ceiling);
-    capped.hint(best.matches);
+    RoundModel capped;
+    try {
+      capped =
+          new RoundModel(
+              problem,
+              () -> ensureDeadline(deadline, "building the break-bounded model"),
+              null,
+              false);
+      RoundObjective.add(capped, problem, quality, ceiling);
+      capped.hint(best.matches);
+    } catch (DeadlineExpiredDuringModelBuild exception) {
+      tracePhase("break-cap-" + ceiling, started, CpSolverStatus.UNKNOWN, best);
+      return CpSolverStatus.UNKNOWN;
+    }
     Duration available = available(deadline, budget.minusNanos(System.nanoTime() - started));
     if (available.isZero()) {
       return CpSolverStatus.UNKNOWN;
@@ -471,7 +1106,17 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
             + " status="
             + status
             + " breaks="
-            + (best.score == null ? "-" : best.score.breaks()));
+            + (best.score == null ? "-" : best.score.breaks())
+            + (best.quality.minimizeChanges()
+                ? " changes=" + (best.bestChanges == Integer.MAX_VALUE ? "-" : best.bestChanges)
+                : ""));
+  }
+
+  private static List<RoundMatchAssignment> hintFor(RoundOnlyProblem problem, Incumbent incumbent) {
+    if (!incumbent.matches.isEmpty()) {
+      return incumbent.matches;
+    }
+    return problem.repairContext().map(context -> context.previousAssignments()).orElse(List.of());
   }
 
   private CpSolver newSolver(int workers, Duration budget) {
@@ -504,6 +1149,14 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       } else {
         status = solver.solve(model.model);
       }
+      if (status == CpSolverStatus.MODEL_INVALID) {
+        String detail = model.model.validate().replaceAll("\\s+", " ").strip();
+        best.trace.accept(
+            "model_invalid="
+                + (detail.isEmpty()
+                    ? "CP-SAT rejected the model or solver parameters"
+                    : detail.substring(0, Math.min(detail.length(), 240))));
+      }
       if (SolverStatusMapper.from(status).hasSolution()) {
         best.offer(model.assignments(solver::booleanValue));
       }
@@ -521,6 +1174,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     final RoundScheduleValidator validator = new RoundScheduleValidator();
     List<RoundMatchAssignment> matches = List.of();
     RoundQualityEvaluator.Score score;
+    int bestChanges = Integer.MAX_VALUE;
     final int minimumBreaks;
 
     Incumbent(
@@ -532,14 +1186,26 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       this.quality = quality;
       this.publish = publish;
       this.trace = trace;
-      this.minimumBreaks = problem.teamIds().size() - 2;
+      this.minimumBreaks = RoundObjective.minimumBreakLowerBound(problem);
     }
 
     void offer(List<RoundMatchAssignment> assignment) {
       var measured = RoundQualityEvaluator.evaluate(problem, assignment, quality);
-      if (measured.improves(score) && validator.validate(problem, assignment).isValid()) {
+      int changes =
+          quality.minimizeChanges()
+              ? RoundRepairEvaluator.changedMatches(problem, assignment)
+              : Integer.MAX_VALUE;
+      boolean improves =
+          quality.minimizeChanges()
+              ? score == null
+                  || measured.failedConditions() < score.failedConditions()
+                  || (measured.failedConditions() == score.failedConditions()
+                      && changes < bestChanges)
+              : measured.improves(score);
+      if (improves && validator.validate(problem, assignment).isValid()) {
         matches = List.copyOf(assignment);
         score = measured;
+        bestChanges = changes;
         publish.accept(matches);
       }
     }
@@ -547,10 +1213,8 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     boolean finished() {
       return score != null
           && score.failedConditions() == 0
-          && (!quality.minimizeBreaks()
-              || (problem.format() == RoundRobinFormat.SINGLE
-                  && problem.teamIds().size() % 2 == 0
-                  && score.breaks() == minimumBreaks));
+          && (!quality.minimizeChanges() || bestChanges == 0)
+          && (!quality.minimizeBreaks() || (minimumBreaks > 0 && score.breaks() == minimumBreaks));
     }
   }
 
@@ -599,7 +1263,11 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
 
   private static void ensureDeadline(RoundScheduleDeadline deadline, String phase) {
     if (deadline.searchBudget(Duration.ofMillis(1)).isZero()) {
-      throw new DeadlineExpiredDuringModelBuild("End-to-end deadline expired " + phase);
+      throw new DeadlineExpiredDuringModelBuild(
+          (deadline.isExpired()
+                  ? "End-to-end deadline expired "
+                  : "End-to-end deadline reached the response reserve ")
+              + phase);
     }
   }
 

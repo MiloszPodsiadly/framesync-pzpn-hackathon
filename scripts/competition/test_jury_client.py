@@ -12,8 +12,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from jury import JuryClient, JuryError, output_status, run_solver_process
-from jury import DEFAULT_PACKAGE_ROOT, _safe_message, _score_kind, _scores_from_status, _validate_feasible
+from jury import ACTIVE_KINDS, MAX_PREVIEW_POINTS, JuryClient, JuryError, output_status, run_solver_process
+from jury import DEFAULT_PACKAGE_ROOT, _base_tests, _kind_pool_size, _safe_message, _score_kind
+from jury import _k3_diagnostics, _scores_from_status, _status_test_states, _validate_feasible
+from jury import task_budget_profile, task_deadline, task_request_deadline
 
 
 class MockState:
@@ -137,11 +139,92 @@ class JuryClientTests(unittest.TestCase):
     def test_reads_status_and_retries_a_bounded_429_after_retry_after(self) -> None:
         self.state.rate_limit_once = True
 
+        started = time.perf_counter()
         status = self.client.status(deadline=time.monotonic() + 3)
+        mock_rtt = time.perf_counter() - started
 
         self.assertEqual(status["base_tests"], {"base_p01": False, "base_p02": True})
         self.assertEqual(self.state.status_calls, 2)
         self.assertEqual(self.state.api_key, "mock-key-must-not-be-printed")
+        self.assertLess(mock_rtt, 3)
+        print(f"MOCK_API_STATUS_RTT_SECONDS={mock_rtt:.3f}")
+
+    def test_deadlines_use_category_ttl_expiry_and_short_mode_reserves(self) -> None:
+        short = task_budget_profile("K4", 25)
+        self.assertEqual(short.total_seconds, 20)
+        self.assertEqual(short.post_reserve_seconds, 1)
+        self.assertEqual(short.safety_reserve_seconds, 1)
+        self.assertEqual(short.validation_reserve_seconds, 0.5)
+        self.assertEqual(task_budget_profile("base", 8).total_seconds, 10)
+        self.assertEqual(task_budget_profile("L5", 16).total_seconds, 60)
+        self.assertEqual(task_budget_profile("K23", 25).total_seconds, 20)
+
+        started_mono = time.monotonic()
+        started_wall = time.time()
+        deadline = task_deadline(
+            started_mono,
+            started_wall,
+            {
+                "kind": "K4",
+                "ttl_seconds": 60,
+                "expires_at": started_wall + 19,
+                "data": {"teams": [f"T{i}" for i in range(25)]},
+            },
+        )
+        self.assertAlmostEqual(deadline - started_mono, 18, delta=0.1)
+        self.assertLessEqual(task_request_deadline(started_mono, "K4", 25), started_mono + 18)
+
+    def test_expired_api_request_deadline_is_not_replaced_by_a_default_timeout(self) -> None:
+        with self.assertRaises(JuryError):
+            self.client.request("/slow", deadline=0)
+
+    def test_stage_two_category_catalog_matches_the_195_point_automatic_scope(self) -> None:
+        self.assertEqual(len(ACTIVE_KINDS), 20)
+        self.assertEqual(
+            set(ACTIVE_KINDS),
+            {
+                "K1", "K3", "K4", "K5", "K6", "K7", "K8", "K13", "K14", "K15",
+                "K16", "K17", "K18", "K19", "K20", "K23", "L1", "L2", "L4", "L5",
+            },
+        )
+        self.assertEqual(MAX_PREVIEW_POINTS, 195)
+        self.assertEqual(_kind_pool_size({"count": 2}), 2)
+        self.assertEqual(_kind_pool_size({"tests": ["a", "b"]}), 2)
+
+    def test_status_interprets_base_results_and_nested_scoring_catalogues(self) -> None:
+        self.assertEqual(
+            _base_tests(
+                {
+                    "tests": {
+                        "base": {
+                            "tests": {
+                                "base_p01": {"verdict": "PASS"},
+                                "base_p02": {"status": "PENDING"},
+                            }
+                        }
+                    }
+                }
+            ),
+            {"base_p01": True, "base_p02": False},
+        )
+        self.assertEqual(
+            _scores_from_status(
+                {
+                    "tests": {
+                        "K3": {
+                            "tests": [
+                                {"test": "K3_01", "conditions": {"K3": {"score": 0.8}}},
+                                {"test": "K3_02", "best_score": 1},
+                            ],
+                            "count": 2,
+                            "points": 15,
+                        }
+                    }
+                },
+                "K3",
+            ),
+            {"K3_01": 0.8, "K3_02": 1},
+        )
 
     def test_task_query_is_encoded_and_submission_body_is_raw_json(self) -> None:
         task = self.client.task("base", "base_p01", deadline=time.monotonic() + 3)
@@ -258,7 +341,9 @@ class JuryClientTests(unittest.TestCase):
         client.task.side_effect = [
             {"kind": "L5", "test": "fixtureA", "data": {}, "token": "token-a"},
             {"kind": "L5", "test": "fixtureA", "data": {}, "token": "token-b"},
-            {"kind": "L5", "test": "fixtureB", "data": {}, "token": "token-c"},
+            {"kind": "L5", "test": "fixtureA", "data": {}, "token": "token-c"},
+            {"kind": "L5", "test": "fixtureA", "data": {}, "token": "token-d"},
+            {"kind": "L5", "test": "fixtureB", "data": {}, "token": "token-e"},
         ]
         known = {}
         rows = []
@@ -272,6 +357,7 @@ class JuryClientTests(unittest.TestCase):
             _score_kind(client, "L5", 2, known, Path("solver"), Path("package"), "test-key", rows)
         self.assertEqual(known, {"fixtureA": 0.6, "fixtureB": 1})
         self.assertEqual(execute.call_count, 2)
+        self.assertEqual(client.task.call_count, 5)
         self.assertNotIn("token-", json.dumps(rows))
 
     def test_known_perfect_case_is_skipped_and_status_scores_are_explicit(self) -> None:
@@ -285,6 +371,69 @@ class JuryClientTests(unittest.TestCase):
         client.task.assert_not_called()
         self.assertEqual(_safe_message("key/a token+b token%2Bb", "key/a", "token+b"),
                          "[redacted] [redacted] [redacted]")
+
+    def test_scored_status_retains_observed_scores_and_reports_unknown_separately(self) -> None:
+        status = {"tests": {"K3": {
+            "K3_p01": {"verdict": "PASS"},
+            "K3_p02": {"conditions": {"K3": {"score": 0.6, "best_score": 0.8}}},
+            "K3_p03": {"status": "FAILED"},
+            "K3_p04": {"status": "PENDING", "score": 0},
+            "K3_p05": {"verdict": "PASS"},
+        }}}
+        self.assertEqual(_scores_from_status(status, "K3")["K3_p02"], 0.8)
+        self.assertEqual(_status_test_states(status, "K3", {"K3_p01": 1}), {
+            "K3_p01": "FULL", "K3_p02": "PARTIAL", "K3_p03": "FAILED",
+            "K3_p04": "NOT_ATTEMPTED", "K3_p05": "UNKNOWN",
+        })
+        client = mock.Mock()
+        _score_kind(client, "K3", 1, {"K3_p05": None}, Path("solver"), Path("package"),
+                    "test-key", [], unknown_score=frozenset({"K3_p05"}))
+        client.task.assert_not_called()
+
+    def test_k3_diagnostics_allow_only_selected_numeric_fields_and_known_phases(self) -> None:
+        stderr = b"\n".join((
+            b"framesync-offline budget_ms=15800 reserve_ms=750",
+            b"framesync-offline status=FEASIBLE elapsed_ms=923.5",
+            b"framesync-offline phase=pattern-filter phase_ms=52 candidates=11",
+            b"framesync-offline phase=fixed-orientation phase_ms=110 status=FEASIBLE breaks=64 "
+            b"build_ms=8 first_ms=49 improved=1",
+            b"framesync-offline phase=fixed-orientation phase_ms=102 status=UNKNOWN breaks=64 "
+            b"build_ms=4 first_ms=-1 improved=0",
+            b"framesync-offline phase=full-optimization phase_ms=423 status=FEASIBLE breaks=62",
+            b"framesync-offline timing RoundSolverTiming[nativeInitialization=PT0.03S, "
+            b"modelBuild=PT0.15S, search=PT0.92S, total=PT1.10S]",
+            b"framesync-offline objective_bound=44.0",
+            b"framesync-offline phase=private-token phase_ms=52 status=FEASIBLE breaks=62",
+            b"framesync-offline phase=fixed-orientation phase_ms=22 build_ms=1 first_ms=private-token improved=1",
+            b"framesync-offline model_invalid=private-token",
+        ))
+        result = _k3_diagnostics(
+            {"teams": list(range(24)), "legs": 2, "tv_picks": [{}], "token": "private-token"},
+            {"penalties": {"breaks": 62}},
+            {"stderr": stderr, "budget_millis": 16100, "first_atomic_result_seconds": 0.91},
+            16.3, 0.23, 0.1, 0.25,
+        )
+        self.assertEqual(result["rounds"], 46)
+        self.assertEqual(result["constraints"]["tv_picks"], 1)
+        self.assertEqual(result["final_breaks"], 62)
+        self.assertEqual(result["first_atomic_result_seconds"], 0.91)
+        self.assertEqual(result["last_atomic_result_millis"], 923.5)
+        self.assertEqual(result["objective_bound"], 44.0)
+        self.assertEqual(result["objective_bound_scope"], "global")
+        self.assertEqual(result["jvm_budget_millis"], 16100)
+        self.assertEqual(result["effective_jvm_budget_millis"], 15800)
+        self.assertEqual(result["response_reserve_millis"], 750)
+        self.assertEqual(result["native_initialization_seconds"], 0.03)
+        self.assertEqual(
+            [item["phase"] for item in result["phases"]],
+            ["pattern-filter", "fixed-orientation", "fixed-orientation", "full-optimization"],
+        )
+        self.assertEqual(result["phases"][1]["build_millis"], 8)
+        self.assertEqual(result["phases"][1]["first_incumbent_millis"], 49)
+        self.assertIs(result["phases"][1]["improved"], True)
+        self.assertNotIn("first_incumbent_millis", result["phases"][2])
+        self.assertIs(result["phases"][2]["improved"], False)
+        self.assertNotIn("private-token", json.dumps(result))
 
 
 if __name__ == "__main__":

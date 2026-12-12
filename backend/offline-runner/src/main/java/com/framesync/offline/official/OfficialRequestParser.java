@@ -52,7 +52,10 @@ public final class OfficialRequestParser {
         List.of(),
         List.of(),
         List.of(),
+        List.of(),
         null,
+        null,
+        List.of(),
         Map.of(),
         List.of(problem),
         List.of());
@@ -117,6 +120,22 @@ public final class OfficialRequestParser {
               separatedMatches,
               securityGroups,
               topMatches);
+      List<OfficialTelevisionPick> newTelevisionPicks = List.of();
+      Integer playedRounds = null;
+      List<OfficialPreviousMatch> previousSchedule = List.of();
+      if (scored.contains("K23")) {
+        if (!"in_season".equals(mode)) {
+          problem("K23 requires mode=in_season");
+        }
+        if (legs != 1) {
+          problem("K23 requires a single leg");
+        }
+        newTelevisionPicks = parseIdList("new_tv_picks", this::televisionPick);
+        playedRounds = parsePlayedRounds();
+        previousSchedule = parsePreviousSchedule();
+      } else if ("in_season".equals(mode)) {
+        problem("mode=in_season requires scored condition K23");
+      }
       Map<String, JsonNode> resourceFields = parseResourceFields();
 
       return new OfficialCompetitionRequest(
@@ -126,6 +145,7 @@ public final class OfficialRequestParser {
           maxStreak,
           maxBreaksPerTeam,
           televisionPicks,
+          newTelevisionPicks,
           securityPairs,
           homeForbidden,
           homeRequired,
@@ -135,6 +155,8 @@ public final class OfficialRequestParser {
           topMatches,
           scored,
           mode,
+          playedRounds,
+          previousSchedule,
           resourceFields,
           problems,
           warnings);
@@ -371,7 +393,7 @@ public final class OfficialRequestParser {
       exercised.put("K1", legs == 2);
       exercised.put("K4", teams.size() % 2 == 1);
       exercised.put("K9", legs == 2);
-      exercised.put("K3", teams.size() == 20);
+      exercised.put("K3", teams.size() == 16 || teams.size() == 20 || teams.size() == 24);
       exercised.put("L1", teams.size() == 16 && legs == 1);
       exercised.put("L2", teams.size() == 16 && legs == 2);
       Set<Integer> pickedRounds = new HashSet<>();
@@ -407,6 +429,49 @@ public final class OfficialRequestParser {
         }
       }
       return Map.copyOf(fields);
+    }
+
+    private Integer parsePlayedRounds() {
+      Integer playedRounds = integer(root.get("played_rounds"));
+      if (playedRounds == null || playedRounds < 1 || playedRounds >= roundCount()) {
+        problem("K23 requires played_rounds between 1 and the final round");
+        return null;
+      }
+      return playedRounds;
+    }
+
+    private List<OfficialPreviousMatch> parsePreviousSchedule() {
+      JsonNode schedule = root.get("previous_schedule");
+      if (schedule == null || !schedule.isArray()) {
+        problem("K23 requires previous_schedule to be a list");
+        return List.of();
+      }
+      List<OfficialPreviousMatch> matches = new ArrayList<>();
+      Set<OfficialPreviousMatch> unique = new HashSet<>();
+      for (int index = 0; index < schedule.size(); index++) {
+        JsonNode node = schedule.get(index);
+        String where = "previous_schedule[" + index + "]";
+        if (!node.isObject()) {
+          problem(where + ": expected a match object");
+          continue;
+        }
+        Integer round = round(node.get("round"), where);
+        String home = knownTeam(node.get("home"), where);
+        String away = knownTeam(node.get("away"), where);
+        if (home != null && home.equals(away)) {
+          problem(where + ": a team cannot play itself");
+        }
+        if (round == null || home == null || away == null || home.equals(away)) {
+          continue;
+        }
+        OfficialPreviousMatch match = new OfficialPreviousMatch(round, home, away);
+        if (!unique.add(match)) {
+          problem(where + ": duplicate previous match");
+        } else {
+          matches.add(match);
+        }
+      }
+      return List.copyOf(matches);
     }
 
     private void checkSecurityPairOverlap(List<OfficialSecurityPair> pairs) {

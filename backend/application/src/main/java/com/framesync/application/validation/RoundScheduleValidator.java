@@ -217,6 +217,24 @@ public final class RoundScheduleValidator {
         }
       }
     }
+    problem
+        .repairContext()
+        .ifPresent(
+            context -> {
+              for (RoundMatchAssignment previous : context.previousAssignments()) {
+                checkDeadline(deadline);
+                if (previous.roundNumber() <= context.playedRounds()
+                    && !uniqueAssignments.contains(
+                        new AssignmentKey(
+                            previous.homeTeamId(),
+                            previous.awayTeamId(),
+                            previous.roundNumber()))) {
+                  violations.add(
+                      "PLAYED_PREFIX: match orientation changed in round "
+                          + previous.roundNumber());
+                }
+              }
+            });
     validateStreaks(problem, assignments, violations, deadline);
     return new RoundScheduleValidationReport(violations);
   }

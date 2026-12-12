@@ -21,6 +21,23 @@ final class RoundObjective {
     CpModel model = roundModel.model;
     BoolVar[][] homes = roundModel.homes;
     BoolVar[][] aways = roundModel.aways;
+    if (quality.minimizeChanges()) {
+      var repair =
+          problem
+              .repairContext()
+              .orElseThrow(() -> new IllegalArgumentException("Repair objective needs a context"));
+      var retainedAssignments = LinearExpr.newBuilder();
+      repair
+          .previousAssignments()
+          .forEach(match -> retainedAssignments.add(roundModel.match(match)));
+      // Maximizing retained tuples equals minimizing previous assignments absent from the result.
+      model.maximize(retainedAssignments);
+      return;
+    }
+    if (problem.mirrored() && problem.teamIds().size() % 2 == 0 && breaksOnly(quality)) {
+      addEvenBreaks(roundModel, problem, breakCeiling);
+      return;
+    }
     int rounds = homes.length;
     int teams = homes[0].length;
     int leg = problem.roundsPerLeg();
@@ -45,7 +62,7 @@ final class RoundObjective {
         BoolVar a0 = aways[r - 1][team];
         BoolVar a1 = aways[r][team];
         BoolVar sameVenue = model.newBoolVar("");
-        if (breakCeiling != null) {
+        if (breakCeiling != null && problem.format() == RoundRobinFormat.SINGLE && teams % 2 == 0) {
           model.addBoolXor(new Literal[] {h0, h1, sameVenue});
         } else {
           model.addBoolOr(new Literal[] {h0.not(), h1.not(), sameVenue});
@@ -65,7 +82,7 @@ final class RoundObjective {
             .addLessOrEqual(teamBreaks, quality.teamBreakLimit().getAsInt())
             .onlyEnforceIf(limitFailed.not());
       }
-      if (breakCeiling != null) {
+      if (breakCeiling != null && problem.format() == RoundRobinFormat.SINGLE && teams % 2 == 0) {
         // Even in the case where two other teams never break, all remaining teams break at least
         // once.
         model.addLessOrEqual(teamBreaks, breakCeiling - teams + 3);
@@ -80,9 +97,9 @@ final class RoundObjective {
     }
 
     if (quality.minimizeBreaks()) {
-      if (teams % 2 == 0 && problem.format() == RoundRobinFormat.SINGLE) {
-        // Two teams with the same alternating pattern cannot meet, so at most two have no break.
-        model.addGreaterOrEqual(totalBreaks, teams - 2);
+      int minimumBreaks = minimumBreakLowerBound(problem);
+      if (minimumBreaks > 0) {
+        model.addGreaterOrEqual(totalBreaks, minimumBreaks);
       }
       objective.add(totalBreaks);
     }
@@ -91,6 +108,60 @@ final class RoundObjective {
     } else {
       model.addLessOrEqual(totalBreaks, breakCeiling);
     }
+  }
+
+  static boolean breaksOnly(RoundQuality quality) {
+    return quality.minimizeBreaks()
+        && !quality.minimizeChanges()
+        && !quality.avoidBoundaryBreaks()
+        && quality.teamBreakLimit().isEmpty()
+        && !quality.balanceLegHalves();
+  }
+
+  static LinearExpr addEvenBreaks(
+      RoundModel roundModel, RoundOnlyProblem problem, Integer ceiling) {
+    CpModel model = roundModel.model;
+    var homes = roundModel.homes;
+    int last = problem.roundsPerLeg() - 1;
+    var totalBreaks = LinearExpr.newBuilder();
+    for (int team = 0; team < problem.teamIds().size(); team++) {
+      roundModel.checkDeadline();
+      for (int round = 0; round < last; round++) {
+        BoolVar breaks = model.newBoolVar("");
+        model.addBoolXor(new Literal[] {homes[round][team], homes[round + 1][team], breaks});
+        totalBreaks.addTerm(breaks, problem.mirrored() ? 2 : 1);
+      }
+      if (problem.mirrored()) {
+        // The first home/away value is reversed in the second leg.
+        BoolVar boundary = model.newBoolVar("");
+        model.addBoolXor(new Literal[] {homes[last][team], homes[0][team].not(), boundary});
+        totalBreaks.add(boundary);
+      }
+    }
+    LinearExpr breaks = totalBreaks.build();
+    model.addGreaterOrEqual(breaks, minimumBreakLowerBound(problem));
+    if (ceiling == null) {
+      model.minimize(breaks);
+    } else {
+      model.addLessOrEqual(breaks, ceiling);
+    }
+    return breaks;
+  }
+
+  /** At most two teams can alternate venues throughout a leg because every pair must meet. */
+  static int minimumBreakLowerBound(RoundOnlyProblem problem) {
+    int teams = problem.teamIds().size();
+    if (teams % 2 != 0) {
+      return 0;
+    }
+    int perLeg = teams - 2;
+    if (problem.format() == RoundRobinFormat.SINGLE) {
+      return perLeg;
+    }
+    // The leg has an odd number of rounds. A single break makes the first and last venues
+    // different, contributing a third break at the mirror boundary. Two or more first-leg
+    // breaks already contribute at least four across both legs.
+    return problem.mirrored() ? 3 * perLeg : 0;
   }
 
   private static BoolVar failureFlag(CpModel model, boolean requested) {
