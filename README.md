@@ -34,6 +34,8 @@ A successful solve returns `201 Created`, a `Location` header, `scheduleCreated:
 
 `backend:offline-runner` builds a local JSON command-line tool for round-only schedules. It calls the same CP-SAT solver and independent validator as the application. This versioned JSON protocol is internal and local; it is not an official jury contract or a PZPN integration. The examples under `examples/offline/` use synthetic team IDs and are not league data.
 
+The competition file protocol accepts the task `data` object through `--input <file>` and writes the result through `--output <file>`. It supports 2–25 teams, byes, mirrored return legs, all seven removable hard rules, and the maximum home or away streak. The parser preserves team and rule IDs verbatim. Valid requests using `in_season` or resource assignment rules currently return `UNKNOWN`.
+
 Build the self-contained runtime distribution with Java 25 and Gradle 9.9.3:
 
 ```powershell
@@ -64,7 +66,52 @@ docker run --rm --network none `
 
 Pass `--input <file>` or `--input -` to read JSON from standard input. Competition mode has a trusted 60-second default; a caller may lower it with `--competition-budget-millis <1..60000>`. JSON `runBudget` fields can reduce the trusted total/search budget, but cannot extend it or remove the runner's response reserve. The default mode remains local for compatibility; `--local` makes that choice explicit and allows JSON-configured runs up to one hour.
 
-Competition execution is capped at 16 teams, matching the current tested single/double round-robin scale. Standard output contains exactly one JSON response; timing and runtime diagnostics go to standard error. The cooperative end-to-end deadline starts when the Java CLI enters `main` and covers argument/input parsing, native initialization, model construction, search, validation and serialization. Cold JVM process startup is measured separately by the subprocess smoke test. CP-SAT's time limit is cooperative; the test also applies an external process timeout and measures from launch through complete output and process termination. The local target is at most 50 seconds, with the test killing a stuck process after 55 seconds. A future jury adapter is not present or tested; its trusted 60-second deadline must start before fetch and include submission. A resolved feasible or infeasible result exits 0; invalid input exits 2 and a runtime failure exits 1. `UNKNOWN` remains unresolved and is never reported as infeasible. See [the feasible sample](examples/offline/feasible-eight-team.local.json) and [the infeasible sample](examples/offline/infeasible-page-five.local.json).
+The competition file adapter writes validated UTF-8 JSON atomically to a fresh output path and sends diagnostics to stderr. It measures its budget from JVM startup. The default is 8 seconds for up to 8 teams and 58 seconds for larger leagues. The optional `--budget-millis` argument can shorten it. The jury client derives this argument from the remaining task TTL and reserves time for validation and upload. The independent harness applies final limits of 10 seconds for 8 teams and 60 seconds for larger leagues. For 24 and 25 teams, 60 seconds is the project target. The harness reads the supplied `tests/index.json` and gives expected results only to the validator.
+
+Build once, then use the root launchers from any working directory:
+
+```powershell
+.\gradlew.bat --no-daemon :backend:offline-runner:installDist
+.\solve.cmd --input ".datasets\pzpn2026\tests\base\base_01.input.json" --output "backend\offline-runner\build\base_01.result.json"
+```
+
+Build the Linux competition image from the installed distribution. The build context contains the Linux runtime JARs and MIT license. UID 10000 runs the solver. Mount the input read-only and use a writable directory for the output.
+
+```powershell
+docker build --network none -f Dockerfile.competition -t framesync-competition:fs002 .
+python -X utf8 scripts/run-pzpn-public-tests.py --image framesync-competition:fs002 --suite base --relabel-probe
+python -X utf8 scripts/run-pzpn-public-tests.py --image framesync-competition:fs002 --suite all --large-timeout-seconds 60 --large-target-seconds 60
+python -X utf8 scripts/run-pzpn-public-tests.py --image framesync-competition:fs002 --suite L5 --relabel-selected 2 --measure-peak --large-timeout-seconds 60 --large-target-seconds 60
+python -X utf8 scripts/competition/scale-tests.py --image framesync-competition:fs002 --large-only --measure-peak
+```
+
+Each test runs a cold container with the network disabled, two CPUs, 1 GiB RAM and 128 PIDs. Extract the official package under `.datasets/pzpn2026` or pass `--package-root`. Add `--measure-peak` to sample peak cgroup memory at process exit.
+
+The jury client reads `PZPN_API_KEY` from the process or prompts without echo. It submits one task at a time and uses `/status` as the authority for the qualification flag and preview points. Dry runs and mock tests use local data.
+
+```powershell
+python .\scripts\competition\test_jury_client.py
+python .\scripts\competition\jury.py qualify --dry-run
+python .\scripts\competition\jury.py score --kind all --dry-run
+```
+
+After the local build is ready, explicitly run the live commands in the TeamMi terminal:
+
+```powershell
+python .\scripts\competition\jury.py status
+python .\scripts\competition\jury.py qualify
+python .\scripts\competition\jury.py score --kind all
+python .\scripts\competition\jury.py score --kind L5
+```
+
+On Windows hosts that block native OR-Tools libraries, use Linux Docker for the same client. Enter the key at its hidden prompt.
+
+```powershell
+docker run --rm -it --cpus=2 --memory=1g --pids-limit=128 --mount "type=bind,source=${PWD},target=/workspace" -w /workspace gradle:9.9.3-jdk25-noble python3 scripts/competition/jury.py qualify --solver /workspace/solve.sh
+docker run --rm -it --cpus=2 --memory=1g --pids-limit=128 --mount "type=bind,source=${PWD},target=/workspace" -w /workspace gradle:9.9.3-jdk25-noble python3 scripts/competition/jury.py score --kind all --solver /workspace/solve.sh
+```
+
+`score --kind <code> --test <observed-name>` targets an individual test returned by the API. Scored runs write sanitized summaries to ignored `.jury-results/`. See the [verification record](docs/branch-scope.md#validation-record) for current evidence.
 
 ## Docker workspace
 

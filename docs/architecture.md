@@ -62,7 +62,7 @@ offline-runner -> application + scheduling-engine
 
 `domain` stays framework-free. `application` owns inbound/outbound use case and repository/solver ports. `scheduling-engine` implements the solver port and accepts immutable planning input. `infrastructure` implements repository ports using Spring JDBC and Flyway. `bootstrap` wires adapters and exposes versioned REST endpoints.
 
-The offline runner is an independent adapter over `application` and `scheduling-engine`; it does not depend on Spring Boot, bootstrap, infrastructure, PostgreSQL, or Compose. Its versioned JSON is an internal local protocol, not an official PZPN or jury contract.
+The offline runner is an independent adapter over `application` and `scheduling-engine`; it does not depend on Spring Boot, bootstrap, infrastructure, PostgreSQL, or Compose. It keeps its versioned internal JSON protocol and adds a separate PZPN file-protocol adapter outside the domain. The file adapter is not a live API integration or a claim of PZPN approval or compliance.
 
 ## PostgreSQL compatibility note
 

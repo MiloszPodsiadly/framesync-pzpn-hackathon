@@ -2,32 +2,27 @@ package com.framesync.scheduling;
 
 import com.framesync.application.port.out.RoundScheduleDeadline;
 import com.framesync.application.port.out.RoundScheduleSolver;
-import com.framesync.domain.Ids.TeamId;
+import com.framesync.application.validation.RoundQualityEvaluator;
+import com.framesync.application.validation.RoundScheduleValidator;
 import com.framesync.domain.RoundMatchAssignment;
 import com.framesync.domain.RoundOnlyProblem;
+import com.framesync.domain.RoundQuality;
 import com.framesync.domain.RoundRobinFormat;
 import com.framesync.domain.RoundSchedulingReason;
 import com.framesync.domain.RoundSchedulingResult;
 import com.framesync.domain.RoundSolverTiming;
-import com.framesync.domain.SameRoundHomeConflict;
 import com.framesync.domain.SolverStatus;
-import com.framesync.domain.TelevisionPick;
 import com.google.ortools.Loader;
-import com.google.ortools.sat.BoolVar;
-import com.google.ortools.sat.CpModel;
 import com.google.ortools.sat.CpSolver;
+import com.google.ortools.sat.CpSolverSolutionCallback;
 import com.google.ortools.sat.CpSolverStatus;
-import com.google.ortools.sat.LinearExpr;
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
+import java.util.Optional;
+import java.util.function.Consumer;
 
 /** Complete CP-SAT formulation for round-only single and double round-robin problems. */
 public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
-  private static final int DEADLINE_CHECK_INTERVAL = 128;
   private final SolverOptions options;
 
   public CpSatRoundScheduleSolver(SolverOptions options) {
@@ -43,13 +38,35 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
 
   @Override
   public RoundSchedulingResult solve(RoundOnlyProblem problem, RoundScheduleDeadline deadline) {
+    return solveCompetition(
+            problem,
+            deadline,
+            RoundQuality.none(),
+            false,
+            false,
+            ignored -> {},
+            () -> {},
+            ignored -> {})
+        .schedule();
+  }
+
+  public CompetitionOutcome solveCompetition(
+      RoundOnlyProblem problem,
+      RoundScheduleDeadline deadline,
+      RoundQuality quality,
+      boolean explainConflict,
+      boolean requireMinimalConflict,
+      Consumer<List<RoundMatchAssignment>> onIncumbent,
+      Runnable onInfeasible,
+      Consumer<String> searchTrace) {
     long startedAt = System.nanoTime();
     if (deadline.isExpired()) {
-      return unresolvedResult(
-          startedAt,
-          Duration.ZERO,
-          Duration.ZERO,
-          "End-to-end deadline expired before native initialization");
+      return outcome(
+          unresolvedResult(
+              startedAt,
+              Duration.ZERO,
+              Duration.ZERO,
+              "End-to-end deadline expired before native initialization"));
     }
     long initializationStartedAt = System.nanoTime();
     try {
@@ -62,106 +79,247 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     long nativeInitializedAt = System.nanoTime();
     Duration nativeInitialization = Duration.ofNanos(nativeInitializedAt - initializationStartedAt);
     if (deadline.isExpired()) {
-      return unresolvedResult(
-          startedAt,
-          nativeInitialization,
-          Duration.ZERO,
-          "End-to-end deadline expired during native initialization");
+      return outcome(
+          unresolvedResult(
+              startedAt,
+              nativeInitialization,
+              Duration.ZERO,
+              "End-to-end deadline expired during native initialization"));
     }
 
     long modelBuildStartedAt = System.nanoTime();
-    List<TeamId> teams;
-    List<Integer> rounds;
-    CpModel model;
-    Map<ArcRound, BoolVar> variables = new HashMap<>();
-    long modelOperation = 0;
+    Duration orientationSearch = Duration.ZERO;
+    Incumbent best = new Incumbent(problem, quality, onIncumbent, searchTrace);
+    boolean largeBreakOptimization =
+        quality.minimizeBreaks()
+            && !quality.avoidBoundaryBreaks()
+            && quality.teamBreakLimit().isEmpty()
+            && !quality.balanceLegHalves()
+            && !explainConflict
+            && problem.teamIds().size() >= 12
+            && problem.teamIds().size() % 2 == 0
+            && problem.format() == RoundRobinFormat.SINGLE;
+    RoundModel model;
     try {
       ensureDeadline(deadline, "before model construction");
-      teams = problem.teamIds().stream().sorted(Comparator.comparing(TeamId::value)).toList();
-      ensureDeadline(deadline, "while ordering team IDs");
-      rounds = problem.roundNumbers().stream().sorted().toList();
-      ensureDeadline(deadline, "while ordering rounds");
-      model = new CpModel();
-      for (TeamId home : teams) {
-        for (TeamId away : teams) {
-          if (home.equals(away)) {
-            continue;
+      if (problem.teamIds().size() >= 12
+          && options.maxSolveTime().compareTo(Duration.ofSeconds(1)) >= 0) {
+        for (CircleRounds candidate : CircleRounds.candidates(problem, options.randomSeed())) {
+          RoundModel orientation =
+              new RoundModel(
+                  problem,
+                  () -> ensureDeadline(deadline, "during circle model construction"),
+                  candidate,
+                  false);
+          if (quality.active()) {
+            RoundObjective.add(orientation, problem, quality);
           }
-          for (int round : rounds) {
-            if (++modelOperation % DEADLINE_CHECK_INTERVAL == 0) {
-              ensureDeadline(deadline, "while creating round variables");
-            }
-            variables.put(
-                new ArcRound(home, away, round), model.newBoolVar("x_" + variables.size()));
+          Duration candidateBudget =
+              deadline.searchBudget(
+                  quality.active() ? Duration.ofMillis(400) : Duration.ofMillis(200));
+          if (candidateBudget.isZero()) {
+            break;
+          }
+          CpSolver candidateSolver = newSolver(1, candidateBudget);
+          long candidateSearchStarted = System.nanoTime();
+          tracePhase(
+              "circle-orientation",
+              candidateSearchStarted,
+              solveModel(orientation, candidateSolver, best),
+              best);
+          long finished = System.nanoTime();
+          orientationSearch = orientationSearch.plusNanos(finished - candidateSearchStarted);
+          if (best.finished()) {
+            return outcome(
+                new RoundSchedulingResult(
+                    SolverStatus.FEASIBLE,
+                    RoundSchedulingReason.SOLUTION_FOUND,
+                    best.matches,
+                    new RoundSolverTiming(
+                        nativeInitialization,
+                        Duration.ofNanos(finished - modelBuildStartedAt).minus(orientationSearch),
+                        orientationSearch,
+                        Duration.ofNanos(finished - startedAt)),
+                    List.of("CP-SAT oriented a complete circle schedule")));
           }
         }
       }
-
-      addPairCoverage(model, variables, teams, rounds, problem.format(), deadline);
-      addOneMatchPerTeamPerRound(model, variables, teams, rounds, deadline);
-      addTelevisionPicks(model, variables, problem.televisionPicks(), deadline);
-      addSameRoundHomeConflicts(
-          model, variables, problem.sameRoundHomeConflicts(), teams, rounds, deadline);
-      addMaximumHomeAwayStreak(
-          model, variables, teams, rounds, problem.maximumHomeAwayStreak(), deadline);
-      if (problem.firstHalfRoundCount().isPresent()) {
-        addFirstHalfSplit(
-            model, variables, teams, rounds, problem.firstHalfRoundCount().getAsInt(), deadline);
+      if (largeBreakOptimization) {
+        if (best.matches.isEmpty()) {
+          RoundModel firstFeasible =
+              new RoundModel(
+                  problem,
+                  () -> ensureDeadline(deadline, "during initial feasibility model construction"),
+                  null,
+                  false);
+          Duration budget = deadline.searchBudget(Duration.ofSeconds(2));
+          if (!budget.isZero()) {
+            long firstStarted = System.nanoTime();
+            tracePhase(
+                "initial-feasibility",
+                firstStarted,
+                solveModel(firstFeasible, newSolver(options.workerCount(), budget), best),
+                best);
+            orientationSearch = orientationSearch.plusNanos(System.nanoTime() - firstStarted);
+          }
+        }
+        for (int parity = 0; parity < 2; parity++) {
+          RoundModel patternModel =
+              new RoundModel(
+                  problem,
+                  () -> ensureDeadline(deadline, "during pattern model construction"),
+                  null,
+                  false);
+          AlternatingPatterns.constrain(patternModel, parity);
+          Duration budget = deadline.searchBudget(Duration.ofSeconds(3));
+          if (!budget.isZero()) {
+            long patternStarted = System.nanoTime();
+            CpSolver patternSolver = newSolver(options.workerCount(), budget);
+            CpSolverStatus patternStatus = patternSolver.solve(patternModel.model);
+            if (SolverStatusMapper.from(patternStatus).hasSolution()) {
+              best.offer(patternModel.assignments(patternSolver::booleanValue));
+            }
+            tracePhase("alternating-template", patternStarted, patternStatus, best);
+            long finished = System.nanoTime();
+            orientationSearch = orientationSearch.plusNanos(finished - patternStarted);
+            if (best.finished()) {
+              return outcome(
+                  new RoundSchedulingResult(
+                      SolverStatus.FEASIBLE,
+                      RoundSchedulingReason.SOLUTION_FOUND,
+                      best.matches,
+                      new RoundSolverTiming(
+                          nativeInitialization,
+                          Duration.ofNanos(finished - modelBuildStartedAt).minus(orientationSearch),
+                          orientationSearch,
+                          Duration.ofNanos(finished - startedAt)),
+                      List.of("CP-SAT assigned minimum-break home and away patterns")));
+            }
+          }
+        }
+        orientationSearch = orientationSearch.plus(searchPatternFixtures(problem, deadline, best));
+        if (best.score != null && best.score.breaks() == problem.teamIds().size()) {
+          Duration budget = share(deadline, 8, Duration.ofSeconds(2));
+          if (!budget.isZero()) {
+            long proofStarted = System.nanoTime();
+            CpSolverStatus status =
+                solveBreakCap(problem, quality, deadline, best, best.minimumBreaks, budget, 0);
+            long finished = System.nanoTime();
+            Duration proof = Duration.ofNanos(finished - proofStarted);
+            if (status == CpSolverStatus.INFEASIBLE || best.finished()) {
+              return new CompetitionOutcome(
+                  new RoundSchedulingResult(
+                      SolverStatus.OPTIMAL,
+                      RoundSchedulingReason.SOLUTION_FOUND,
+                      best.matches,
+                      new RoundSolverTiming(
+                          nativeInitialization,
+                          Duration.ofNanos(proofStarted - modelBuildStartedAt)
+                              .minus(orientationSearch),
+                          orientationSearch.plus(proof),
+                          Duration.ofNanos(finished - startedAt)),
+                      List.of("The validated schedule meets the best possible break count")),
+                  Optional.empty(),
+                  (double) best.score.breaks());
+            }
+            orientationSearch = orientationSearch.plus(proof);
+          }
+        }
+      }
+      model =
+          new RoundModel(
+              problem,
+              () -> ensureDeadline(deadline, "during model construction"),
+              null,
+              explainConflict);
+      if (quality.active()) {
+        RoundObjective.add(model, problem, quality);
+        model.hint(best.matches);
       }
       ensureDeadline(deadline, "after model construction");
     } catch (DeadlineExpiredDuringModelBuild exception) {
-      return unresolvedResult(
-          startedAt,
-          nativeInitialization,
-          Duration.ofNanos(Math.max(0, System.nanoTime() - modelBuildStartedAt)),
-          exception.getMessage());
+      return outcome(
+          incumbentOrUnresolved(
+              best,
+              startedAt,
+              nativeInitialization,
+              Duration.ofNanos(Math.max(0, System.nanoTime() - modelBuildStartedAt)),
+              orientationSearch,
+              exception.getMessage()));
     }
     long modelBuiltAt = System.nanoTime();
 
-    CpSolver solver = new CpSolver();
-    solver.getParameters().setNumSearchWorkers(options.workerCount());
-    solver.getParameters().setRandomSeed(options.randomSeed());
-    Duration searchBudget = deadline.searchBudget(options.maxSolveTime());
+    Duration remainingSearch = options.maxSolveTime().minus(orientationSearch);
+    Duration searchBudget = available(deadline, remainingSearch);
     if (searchBudget.isZero()) {
-      return unresolvedResult(
-          startedAt,
-          Duration.ofNanos(nativeInitializedAt - initializationStartedAt),
-          Duration.ofNanos(modelBuiltAt - modelBuildStartedAt),
-          "End-to-end deadline reached the response reserve before search");
+      return outcome(
+          incumbentOrUnresolved(
+              best,
+              startedAt,
+              nativeInitialization,
+              Duration.ofNanos(modelBuiltAt - modelBuildStartedAt),
+              orientationSearch,
+              "End-to-end deadline reached the response reserve before search"));
     }
-    solver.getParameters().setMaxTimeInSeconds(searchBudget.toNanos() / 1_000_000_000.0);
-    CpSolverStatus cpStatus;
+    boolean splitSearch =
+        largeBreakOptimization && searchBudget.compareTo(Duration.ofSeconds(8)) > 0;
+    Duration initialBudget = splitSearch ? searchBudget.dividedBy(3) : searchBudget;
+    if (best.finished()) {
+      return outcome(
+          incumbentOrUnresolved(
+              best,
+              startedAt,
+              nativeInitialization,
+              Duration.ofNanos(modelBuiltAt - modelBuildStartedAt).minus(orientationSearch),
+              orientationSearch,
+              "A validated schedule attained the alternating-pattern lower bound"));
+    }
+    CpSolver solver = newSolver(explainConflict ? 1 : options.workerCount(), initialBudget);
     long searchStartedAt = System.nanoTime();
-    try {
-      cpStatus = solver.solve(model);
-    } catch (LinkageError error) {
-      throw new IllegalStateException(
-          "OR-Tools CP-SAT native execution failed; no scheduling fallback is enabled", error);
+    CpSolverStatus cpStatus = solveModel(model, solver, best);
+    tracePhase("full-optimization", searchStartedAt, cpStatus, best);
+    Double bound =
+        quality.active() && SolverStatusMapper.from(cpStatus).hasSolution()
+            ? solver.bestObjectiveBound()
+            : null;
+    if (splitSearch
+        && cpStatus != CpSolverStatus.OPTIMAL
+        && cpStatus != CpSolverStatus.INFEASIBLE
+        && !best.finished()) {
+      boolean optimal =
+          improveBreakBound(problem, quality, deadline, best, searchStartedAt, searchBudget);
+      Duration remaining = searchBudget.minusNanos(System.nanoTime() - searchStartedAt);
+      Duration finalBudget = available(deadline, remaining);
+      if (optimal || best.finished()) {
+        cpStatus = CpSolverStatus.OPTIMAL;
+        bound = (double) best.score.breaks();
+      } else if (!finalBudget.isZero()) {
+        model.model.clearHints();
+        model.hint(best.matches);
+        solver = newSolver(options.workerCount(), finalBudget);
+        solver.getParameters().setRandomSeed(options.randomSeed() + 1);
+        long continuationStarted = System.nanoTime();
+        cpStatus = solveModel(model, solver, best);
+        tracePhase("full-restart", continuationStarted, cpStatus, best);
+        if (SolverStatusMapper.from(cpStatus).hasSolution()) {
+          bound =
+              bound == null
+                  ? solver.bestObjectiveBound()
+                  : Math.max(bound, solver.bestObjectiveBound());
+        }
+      }
     }
     long searchFinishedAt = System.nanoTime();
 
     SolverStatus status = SolverStatusMapper.from(cpStatus);
-    List<RoundMatchAssignment> assignments = new ArrayList<>();
-    if (status.hasSolution()) {
-      long extractionOperation = 0;
-      for (Map.Entry<ArcRound, BoolVar> entry : variables.entrySet()) {
-        if (++extractionOperation % DEADLINE_CHECK_INTERVAL == 0 && deadline.isExpired()) {
-          return unresolvedResult(
-              startedAt,
-              Duration.ofNanos(nativeInitializedAt - initializationStartedAt),
-              Duration.ofNanos(modelBuiltAt - modelBuildStartedAt),
-              "End-to-end deadline expired while collecting the solver incumbent");
-        }
-        if (solver.booleanValue(entry.getValue())) {
-          ArcRound selected = entry.getKey();
-          assignments.add(
-              new RoundMatchAssignment(selected.home(), selected.away(), selected.roundNumber()));
-        }
-      }
-      assignments.sort(
-          Comparator.comparingInt(RoundMatchAssignment::roundNumber)
-              .thenComparing(item -> item.homeTeamId().value())
-              .thenComparing(item -> item.awayTeamId().value()));
+    Optional<List<String>> conflict = Optional.empty();
+    if (!best.matches.isEmpty() && !status.hasSolution()) {
+      status = SolverStatus.FEASIBLE;
+    } else if (status.hasSolution() && best.matches.isEmpty()) {
+      status = SolverStatus.MODEL_INVALID;
+    } else if (explainConflict && status == SolverStatus.INFEASIBLE) {
+      onInfeasible.run();
+      conflict = RoundConflictReducer.reduce(model, solver, deadline, requireMinimalConflict);
     }
     String diagnostic =
         switch (status) {
@@ -181,10 +339,248 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     RoundSolverTiming timing =
         new RoundSolverTiming(
             Duration.ofNanos(nativeInitializedAt - initializationStartedAt),
-            Duration.ofNanos(modelBuiltAt - modelBuildStartedAt),
-            Duration.ofNanos(searchFinishedAt - searchStartedAt),
+            Duration.ofNanos(modelBuiltAt - modelBuildStartedAt).minus(orientationSearch),
+            orientationSearch.plusNanos(searchFinishedAt - searchStartedAt),
             Duration.ofNanos(System.nanoTime() - startedAt));
-    return new RoundSchedulingResult(status, reason, assignments, timing, List.of(diagnostic));
+    return new CompetitionOutcome(
+        new RoundSchedulingResult(status, reason, best.matches, timing, List.of(diagnostic)),
+        conflict,
+        bound);
+  }
+
+  private Duration searchPatternFixtures(
+      RoundOnlyProblem problem, RoundScheduleDeadline deadline, Incumbent best) {
+    Duration allowance = share(deadline, 3, Duration.ofSeconds(18));
+    if (allowance.compareTo(Duration.ofMillis(750)) < 0) {
+      return Duration.ZERO;
+    }
+    long started = System.nanoTime();
+    int ceiling = problem.teamIds().size();
+    var candidates =
+        AlternatingPatterns.nearMinimum(
+            problem, ceiling, () -> ensureDeadline(deadline, "generating venue patterns"));
+    best.trace.accept(
+        "phase=pattern-filter phase_ms="
+            + (System.nanoTime() - started) / 1_000_000
+            + " candidates="
+            + candidates.size());
+    Duration searchSpent = Duration.ZERO;
+    for (var candidate : candidates) {
+      if (best.score != null && candidate.breaks() >= best.score.breaks()) {
+        break;
+      }
+      Duration remaining = allowance.minusNanos(System.nanoTime() - started);
+      if (remaining.compareTo(Duration.ofMillis(100)) < 0) {
+        break;
+      }
+      RoundModel compiled =
+          new RoundModel(
+              problem, () -> ensureDeadline(deadline, "building pattern fixtures"), null, false);
+      AlternatingPatterns.constrain(compiled, candidate);
+      Duration budget =
+          available(
+              deadline,
+              remaining.compareTo(Duration.ofMillis(400)) < 0 ? remaining : Duration.ofMillis(400));
+      if (budget.isZero()) {
+        break;
+      }
+      long searchStarted = System.nanoTime();
+      CpSolver solver = newSolver(options.workerCount(), budget);
+      tracePhase(
+          "pattern-fixtures-" + candidate.breaks(),
+          searchStarted,
+          solveModel(compiled, solver, best),
+          best);
+      searchSpent = searchSpent.plusNanos(System.nanoTime() - searchStarted);
+    }
+    return searchSpent;
+  }
+
+  private boolean improveBreakBound(
+      RoundOnlyProblem problem,
+      RoundQuality quality,
+      RoundScheduleDeadline deadline,
+      Incumbent best,
+      long portfolioStarted,
+      Duration portfolioBudget) {
+    if (best.score == null) {
+      return false;
+    }
+    int lowerBound = best.minimumBreaks;
+    for (int attempt = 0; attempt < 3 && !best.finished(); attempt++) {
+      Duration remaining = portfolioBudget.minusNanos(System.nanoTime() - portfolioStarted);
+      Duration budget = available(deadline, remaining.dividedBy(2));
+      if (budget.compareTo(Duration.ofMillis(750)) < 0) {
+        return false;
+      }
+      int before = best.score.breaks();
+      int ceiling = attempt == 0 ? Math.max(lowerBound, before - 4) : before - 2;
+      CpSolverStatus repairStatus =
+          solveBreakCap(problem, quality, deadline, best, ceiling, budget, attempt);
+      if (repairStatus == CpSolverStatus.INFEASIBLE && ceiling == before - 2) {
+        return true;
+      }
+    }
+    return best.finished();
+  }
+
+  private CpSolverStatus solveBreakCap(
+      RoundOnlyProblem problem,
+      RoundQuality quality,
+      RoundScheduleDeadline deadline,
+      Incumbent best,
+      int ceiling,
+      Duration budget,
+      int seedOffset) {
+    long started = System.nanoTime();
+    RoundModel capped =
+        new RoundModel(
+            problem,
+            () -> ensureDeadline(deadline, "building the break-bounded model"),
+            null,
+            false);
+    RoundObjective.add(capped, problem, quality, ceiling);
+    capped.hint(best.matches);
+    Duration available = available(deadline, budget.minusNanos(System.nanoTime() - started));
+    if (available.isZero()) {
+      return CpSolverStatus.UNKNOWN;
+    }
+    CpSolver repair = newSolver(options.workerCount(), available);
+    repair.getParameters().setRandomSeed(options.randomSeed() + seedOffset);
+    CpSolverStatus status = solveModel(capped, repair, best);
+    tracePhase("break-cap-" + ceiling, started, status, best);
+    return status;
+  }
+
+  private static Duration available(RoundScheduleDeadline deadline, Duration maximum) {
+    return maximum.isPositive() ? deadline.searchBudget(maximum) : Duration.ZERO;
+  }
+
+  private static Duration share(RoundScheduleDeadline deadline, int divisor, Duration maximum) {
+    Duration share = deadline.remaining().dividedBy(divisor);
+    return available(deadline, share.compareTo(maximum) < 0 ? share : maximum);
+  }
+
+  private static void tracePhase(
+      String phase, long startedAt, CpSolverStatus status, Incumbent best) {
+    best.trace.accept(
+        "phase="
+            + phase
+            + " phase_ms="
+            + (System.nanoTime() - startedAt) / 1_000_000
+            + " status="
+            + status
+            + " breaks="
+            + (best.score == null ? "-" : best.score.breaks()));
+  }
+
+  private CpSolver newSolver(int workers, Duration budget) {
+    CpSolver solver = new CpSolver();
+    solver.getParameters().setNumSearchWorkers(workers);
+    solver.getParameters().setRandomSeed(options.randomSeed());
+    solver.getParameters().setMaxTimeInSeconds(budget.toNanos() / 1_000_000_000.0);
+    return solver;
+  }
+
+  private static CpSolverStatus solveModel(RoundModel model, CpSolver solver, Incumbent best) {
+    try {
+      CpSolverStatus status;
+      if (best.quality.active()) {
+        CpSolverSolutionCallback callback =
+            new CpSolverSolutionCallback() {
+              @Override
+              public void onSolutionCallback() {
+                best.offer(model.assignments(this::booleanValue));
+                if (best.finished()) {
+                  stopSearch();
+                }
+              }
+            };
+        try {
+          status = solver.solve(model.model, callback);
+        } finally {
+          callback.delete();
+        }
+      } else {
+        status = solver.solve(model.model);
+      }
+      if (SolverStatusMapper.from(status).hasSolution()) {
+        best.offer(model.assignments(solver::booleanValue));
+      }
+      return status;
+    } catch (LinkageError error) {
+      throw new IllegalStateException("OR-Tools CP-SAT native execution failed", error);
+    }
+  }
+
+  private static final class Incumbent {
+    final RoundOnlyProblem problem;
+    final RoundQuality quality;
+    final Consumer<List<RoundMatchAssignment>> publish;
+    final Consumer<String> trace;
+    final RoundScheduleValidator validator = new RoundScheduleValidator();
+    List<RoundMatchAssignment> matches = List.of();
+    RoundQualityEvaluator.Score score;
+    final int minimumBreaks;
+
+    Incumbent(
+        RoundOnlyProblem problem,
+        RoundQuality quality,
+        Consumer<List<RoundMatchAssignment>> publish,
+        Consumer<String> trace) {
+      this.problem = problem;
+      this.quality = quality;
+      this.publish = publish;
+      this.trace = trace;
+      this.minimumBreaks = problem.teamIds().size() - 2;
+    }
+
+    void offer(List<RoundMatchAssignment> assignment) {
+      var measured = RoundQualityEvaluator.evaluate(problem, assignment, quality);
+      if (measured.improves(score) && validator.validate(problem, assignment).isValid()) {
+        matches = List.copyOf(assignment);
+        score = measured;
+        publish.accept(matches);
+      }
+    }
+
+    boolean finished() {
+      return score != null
+          && score.failedConditions() == 0
+          && (!quality.minimizeBreaks()
+              || (problem.format() == RoundRobinFormat.SINGLE
+                  && problem.teamIds().size() % 2 == 0
+                  && score.breaks() == minimumBreaks));
+    }
+  }
+
+  public record CompetitionOutcome(
+      RoundSchedulingResult schedule, Optional<List<String>> conflict, Double objectiveBound) {}
+
+  private static CompetitionOutcome outcome(RoundSchedulingResult schedule) {
+    return new CompetitionOutcome(schedule, Optional.empty(), null);
+  }
+
+  private static RoundSchedulingResult incumbentOrUnresolved(
+      Incumbent best,
+      long startedAt,
+      Duration nativeInitialization,
+      Duration modelBuild,
+      Duration search,
+      String diagnostic) {
+    if (best.matches.isEmpty()) {
+      return unresolvedResult(startedAt, nativeInitialization, modelBuild, diagnostic);
+    }
+    return new RoundSchedulingResult(
+        SolverStatus.FEASIBLE,
+        RoundSchedulingReason.SOLUTION_FOUND,
+        best.matches,
+        new RoundSolverTiming(
+            nativeInitialization,
+            modelBuild,
+            search,
+            Duration.ofNanos(System.nanoTime() - startedAt)),
+        List.of(diagnostic));
   }
 
   private static RoundSchedulingResult unresolvedResult(
@@ -202,181 +598,10 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
   }
 
   private static void ensureDeadline(RoundScheduleDeadline deadline, String phase) {
-    if (deadline.isExpired()) {
+    if (deadline.searchBudget(Duration.ofMillis(1)).isZero()) {
       throw new DeadlineExpiredDuringModelBuild("End-to-end deadline expired " + phase);
     }
   }
-
-  private static void addPairCoverage(
-      CpModel model,
-      Map<ArcRound, BoolVar> variables,
-      List<TeamId> teams,
-      List<Integer> rounds,
-      RoundRobinFormat format,
-      RoundScheduleDeadline deadline) {
-    int pairOccurrences = format == RoundRobinFormat.SINGLE ? 1 : 2;
-    long operation = 0;
-    for (int first = 0; first < teams.size(); first++) {
-      TeamId a = teams.get(first);
-      for (int second = first + 1; second < teams.size(); second++) {
-        ensureDeadline(deadline, "while adding pair coverage");
-        TeamId b = teams.get(second);
-        List<BoolVar> pairVariables = new ArrayList<>();
-        List<BoolVar> firstHosts = new ArrayList<>();
-        List<BoolVar> secondHosts = new ArrayList<>();
-        for (int round : rounds) {
-          if (++operation % DEADLINE_CHECK_INTERVAL == 0) {
-            ensureDeadline(deadline, "while adding pair coverage");
-          }
-          pairVariables.add(variables.get(new ArcRound(a, b, round)));
-          pairVariables.add(variables.get(new ArcRound(b, a, round)));
-          firstHosts.add(variables.get(new ArcRound(a, b, round)));
-          secondHosts.add(variables.get(new ArcRound(b, a, round)));
-        }
-        model.addEquality(sum(pairVariables), pairOccurrences);
-        if (format == RoundRobinFormat.DOUBLE) {
-          model.addEquality(sum(firstHosts), 1);
-          model.addEquality(sum(secondHosts), 1);
-        }
-      }
-    }
-  }
-
-  private static void addOneMatchPerTeamPerRound(
-      CpModel model,
-      Map<ArcRound, BoolVar> variables,
-      List<TeamId> teams,
-      List<Integer> rounds,
-      RoundScheduleDeadline deadline) {
-    for (TeamId team : teams) {
-      for (int round : rounds) {
-        ensureDeadline(deadline, "while adding team-round coverage");
-        List<BoolVar> incidentVariables = new ArrayList<>();
-        for (TeamId opponent : teams) {
-          if (!team.equals(opponent)) {
-            incidentVariables.add(variables.get(new ArcRound(team, opponent, round)));
-            incidentVariables.add(variables.get(new ArcRound(opponent, team, round)));
-          }
-        }
-        model.addEquality(sum(incidentVariables), 1);
-      }
-    }
-  }
-
-  private static void addTelevisionPicks(
-      CpModel model,
-      Map<ArcRound, BoolVar> variables,
-      List<TelevisionPick> picks,
-      RoundScheduleDeadline deadline) {
-    for (TelevisionPick pick : picks) {
-      ensureDeadline(deadline, "while adding television picks");
-      if (pick.homeTeamId().isPresent()) {
-        TeamId home = pick.homeTeamId().get();
-        TeamId away = home.equals(pick.firstTeamId()) ? pick.secondTeamId() : pick.firstTeamId();
-        model.addEquality(variables.get(new ArcRound(home, away, pick.roundNumber())), 1);
-      } else {
-        BoolVar firstOrientation =
-            variables.get(
-                new ArcRound(pick.firstTeamId(), pick.secondTeamId(), pick.roundNumber()));
-        BoolVar secondOrientation =
-            variables.get(
-                new ArcRound(pick.secondTeamId(), pick.firstTeamId(), pick.roundNumber()));
-        model.addEquality(LinearExpr.sum(new BoolVar[] {firstOrientation, secondOrientation}), 1);
-      }
-    }
-  }
-
-  private static void addSameRoundHomeConflicts(
-      CpModel model,
-      Map<ArcRound, BoolVar> variables,
-      List<SameRoundHomeConflict> conflicts,
-      List<TeamId> teams,
-      List<Integer> rounds,
-      RoundScheduleDeadline deadline) {
-    for (SameRoundHomeConflict conflict : conflicts) {
-      for (int round : rounds) {
-        ensureDeadline(deadline, "while adding same-round home conflicts");
-        List<BoolVar> homeVariables = new ArrayList<>();
-        addHomeVariables(homeVariables, variables, conflict.firstTeamId(), round, teams, deadline);
-        addHomeVariables(homeVariables, variables, conflict.secondTeamId(), round, teams, deadline);
-        model.addLessOrEqual(sum(homeVariables), 1);
-      }
-    }
-  }
-
-  private static void addMaximumHomeAwayStreak(
-      CpModel model,
-      Map<ArcRound, BoolVar> variables,
-      List<TeamId> teams,
-      List<Integer> rounds,
-      int maximumStreak,
-      RoundScheduleDeadline deadline) {
-    int windowLength = maximumStreak + 1;
-    if (windowLength > rounds.size()) {
-      return;
-    }
-    for (TeamId team : teams) {
-      for (int start = 0; start + windowLength <= rounds.size(); start++) {
-        ensureDeadline(deadline, "while adding home-away streak constraints");
-        List<BoolVar> homeVariables = new ArrayList<>();
-        for (int offset = 0; offset < windowLength; offset++) {
-          addHomeVariables(
-              homeVariables, variables, team, rounds.get(start + offset), teams, deadline);
-        }
-        LinearExpr homeCount = sum(homeVariables);
-        model.addGreaterOrEqual(homeCount, 1);
-        model.addLessOrEqual(homeCount, maximumStreak);
-      }
-    }
-  }
-
-  private static void addFirstHalfSplit(
-      CpModel model,
-      Map<ArcRound, BoolVar> variables,
-      List<TeamId> teams,
-      List<Integer> rounds,
-      int firstHalfRoundCount,
-      RoundScheduleDeadline deadline) {
-    for (int first = 0; first < teams.size(); first++) {
-      TeamId a = teams.get(first);
-      for (int second = first + 1; second < teams.size(); second++) {
-        ensureDeadline(deadline, "while adding first-half constraints");
-        TeamId b = teams.get(second);
-        List<BoolVar> pairFirstHalf = new ArrayList<>();
-        for (int round : rounds) {
-          if (round <= firstHalfRoundCount) {
-            pairFirstHalf.add(variables.get(new ArcRound(a, b, round)));
-            pairFirstHalf.add(variables.get(new ArcRound(b, a, round)));
-          }
-        }
-        model.addEquality(sum(pairFirstHalf), 1);
-      }
-    }
-  }
-
-  private static void addHomeVariables(
-      List<BoolVar> target,
-      Map<ArcRound, BoolVar> variables,
-      TeamId team,
-      int round,
-      List<TeamId> teams,
-      RoundScheduleDeadline deadline) {
-    long operation = 0;
-    for (TeamId opponent : teams) {
-      if (++operation % DEADLINE_CHECK_INTERVAL == 0) {
-        ensureDeadline(deadline, "while enumerating home variables");
-      }
-      if (!team.equals(opponent)) {
-        target.add(variables.get(new ArcRound(team, opponent, round)));
-      }
-    }
-  }
-
-  private static LinearExpr sum(List<BoolVar> variables) {
-    return LinearExpr.sum(variables.toArray(BoolVar[]::new));
-  }
-
-  private record ArcRound(TeamId home, TeamId away, int roundNumber) {}
 
   private static final class DeadlineExpiredDuringModelBuild extends RuntimeException {
     private static final long serialVersionUID = 1L;
