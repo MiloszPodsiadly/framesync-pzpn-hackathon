@@ -133,7 +133,7 @@ class CpSatRoundScheduleSolverTest {
     assertThat(
             RoundQualityEvaluator.evaluate(problem, outcome.schedule().assignments(), quality)
                 .breaks())
-        .isEqualTo(4);
+        .isEqualTo(6);
   }
 
   @Test

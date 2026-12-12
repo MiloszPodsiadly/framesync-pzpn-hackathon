@@ -418,6 +418,7 @@ def run_solver_process(
             "stdout": b"",
             "stderr": type(error).__name__,
             "wall_seconds": time.monotonic() - started,
+            "budget_millis": budget_millis,
             "timed_out": False,
             "first_atomic_result_seconds": None,
         }
@@ -452,6 +453,7 @@ def run_solver_process(
         "stdout": stdout,
         "stderr": stderr,
         "wall_seconds": time.monotonic() - started,
+        "budget_millis": budget_millis,
         "timed_out": timed_out,
         "first_atomic_result_seconds": first_atomic_result_seconds,
     }
@@ -704,6 +706,83 @@ def _verify_task_identity(task: dict[str, Any], kind: str, test: str | None) -> 
         raise JuryError("task response data must be an input object")
 
 
+def _k3_diagnostics(
+    data: dict[str, Any], result: dict[str, Any], solver: dict[str, Any],
+    timeout: float, get_seconds: float, validation_seconds: float, submit_seconds: float,
+) -> dict[str, Any]:
+    def array_count(name: str) -> int | None:
+        value = data.get(name, [])
+        return len(value) if isinstance(value, list) else None
+
+    teams, legs = array_count("teams"), _number(data.get("legs", 1))
+    rules = (
+        "tv_picks", "security_pairs", "security_groups", "home_forbidden", "home_required",
+        "forbidden_match", "separated_matches",
+    )
+    phases = []
+    bound = None
+    last_result = None
+    initialization = model = search = None
+    stderr = solver.get("stderr")
+    if isinstance(stderr, bytes):
+        for line in stderr[-32768:].splitlines():
+            text = line.decode("ascii", errors="replace")
+            phase = re.fullmatch(
+                r"framesync-offline phase=(circle-fit|circle-orientation|initial-feasibility|"
+                r"alternating-template|pattern-filter|pattern-fixtures-\d{1,4}|"
+                r"full-optimization|full-restart|break-cap-\d{1,4}|break-neighborhood-\d{1,2})"
+                r" phase_ms=(\d{1,5})(?: status="
+                r"(OPTIMAL|FEASIBLE|INFEASIBLE|UNKNOWN|MODEL_INVALID))?"
+                r"(?: breaks=(\d{1,5}|-))?(?: candidates=(\d{1,5}))?",
+                text,
+            )
+            if phase:
+                name, elapsed, status, breaks, candidates = phase.groups()
+                row = {"phase": name, "wall_millis": int(elapsed)}
+                for field, raw in (("breaks", breaks), ("candidates", candidates)):
+                    if raw and raw != "-":
+                        row[field] = int(raw)
+                if status:
+                    row["status"] = status
+                phases.append(row)
+                continue
+            objective = re.fullmatch(r"framesync-offline objective_bound=(-?\d{1,6}(?:\.\d{1,12})?)", text)
+            if objective:
+                bound = float(objective[1])
+            publication = re.fullmatch(
+                r"framesync-offline status=(?:FEASIBLE|INFEASIBLE_PROVEN) elapsed_ms=(\d{1,6}(?:\.\d{1,12})?)", text
+            )
+            if publication:
+                last_result = float(publication[1])
+            timing = re.fullmatch(
+                r"framesync-offline timing RoundSolverTiming\[nativeInitialization=PT(\d+(?:\.\d+)?)S, "
+                r"modelBuild=PT(\d+(?:\.\d+)?)S, search=PT(\d+(?:\.\d+)?)S, total=PT\d+(?:\.\d+)?S\]",
+                text,
+            )
+            if timing:
+                initialization, model, search = map(float, timing.groups())
+    penalties = result.get("penalties")
+    return {
+        "teams": teams,
+        "legs": legs,
+        "rounds": (teams - (teams % 2 == 0)) * legs if teams and legs in (1, 2) else None,
+        "constraints": {name: array_count(name) for name in rules},
+        "first_atomic_result_seconds": _number(solver.get("first_atomic_result_seconds")),
+        "last_atomic_result_millis": last_result,
+        "final_breaks": _number(penalties.get("breaks")) if isinstance(penalties, dict) else None,
+        "objective_bound": bound,
+        "get_and_staging_seconds": round(get_seconds, 3),
+        "solver_watchdog_seconds": round(timeout, 3),
+        "jvm_budget_millis": _number(solver.get("budget_millis")),
+        "native_initialization_seconds": initialization,
+        "model_build_seconds": model,
+        "search_including_presolve_seconds": search,
+        "validation_seconds": round(validation_seconds, 3),
+        "submit_seconds": round(submit_seconds, 3),
+        "phases": phases[:48],
+    }
+
+
 def _run_task(
     client: JuryClient,
     task: dict[str, Any],
@@ -724,12 +803,14 @@ def _run_task(
         output_path = Path(temporary_directory) / "result.json"
         input_path.write_text(json.dumps(task["data"], ensure_ascii=False), encoding="utf-8")
         search_cap = BASE_SOLVER_CAP_SECONDS if team_count is not None and team_count <= 8 else LARGE_SOLVER_CAP_SECONDS
-        timeout = min(search_cap, solver_deadline - time.monotonic())
+        solve_started = time.monotonic()
+        timeout = min(search_cap, solver_deadline - solve_started)
         if timeout <= 0:
             raise LocalSolveError("task deadline leaves no time to solve while reserving submission time")
         solver_result = run_solver_process(
             solver, input_path, output_path, timeout_seconds=timeout
         )
+        validation_started = time.monotonic()
         size = output_path.stat().st_size if output_path.exists() else 0
         if size == 0 or size > MAX_RESULT_BYTES:
             raise LocalSolveError("solver result is missing or exceeds 256 KiB")
@@ -771,7 +852,8 @@ def _run_task(
             raise LocalSolveError("solver result exceeds 256 KiB")
         token = task["token"]
         post_deadline = deadline - profile.safety_reserve_seconds
-        if post_deadline - time.monotonic() <= 0:
+        submit_started = time.monotonic()
+        if post_deadline - submit_started <= 0:
             raise LocalSolveError("not enough time remains for a safe result submission")
         try:
             response = client.submit(token, body, deadline=post_deadline)
@@ -792,6 +874,11 @@ def _run_task(
         raise JuryError("result response names a different kind")
     response["client_wall_seconds"] = round(time.monotonic() - started_mono, 3)
     response["solver_wall_seconds"] = round(solver_result["wall_seconds"], 3)
+    if task["kind"] == "K3":
+        response["solver_diagnostics"] = _k3_diagnostics(
+            task["data"], result, solver_result, timeout, solve_started - started_mono,
+            submit_started - validation_started, time.monotonic() - submit_started,
+        )
     return response
 
 
@@ -927,7 +1014,7 @@ def _condition_score(record: Any, kind: str) -> float | int | None:
     return _number(record)
 
 
-def _scores_from_status(status: dict[str, Any], kind: str) -> dict[str, float | int | None]:
+def _status_test_records(status: dict[str, Any], kind: str) -> dict[str, Any]:
     tests = status.get("tests")
     if not isinstance(tests, dict):
         return {}
@@ -946,17 +1033,53 @@ def _scores_from_status(status: dict[str, Any], kind: str) -> dict[str, float | 
                 "passed", "total", "tests", "kind", "points_preview",
             }
             return {
-                name: _condition_score(record, kind)
+                name: record
                 for name, record in grouped.items()
                 if isinstance(name, str) and TEST_NAME.fullmatch(name) and name not in metadata
             }
     return {
-        name: _condition_score(record, kind)
+        name: record
         for name, record in tests.items()
         if isinstance(name, str) and TEST_NAME.fullmatch(name) and (
             (isinstance(record, dict) and record.get("kind") == kind) or name.startswith(kind + "_")
         )
     }
+
+
+def _scores_from_status(status: dict[str, Any], kind: str) -> dict[str, float | int | None]:
+    scores = {}
+    for name, record in _status_test_records(status, kind).items():
+        best = _number(record.get("best_score")) if isinstance(record, dict) else None
+        conditions = record.get("conditions") if isinstance(record, dict) else None
+        condition = conditions.get(kind) if isinstance(conditions, dict) else None
+        if best is None and isinstance(condition, dict):
+            best = _number(condition.get("best_score"))
+        scores[name] = best if best is not None else _condition_score(record, kind)
+    return scores
+
+
+def _status_test_states(
+    status: dict[str, Any], kind: str, observed_scores: dict[str, float | int | None],
+) -> dict[str, str]:
+    records = _status_test_records(status, kind)
+    status_scores = _scores_from_status(status, kind)
+    states = {}
+    for name in sorted(records.keys() | observed_scores.keys()):
+        record = records.get(name)
+        verdict = record.get("verdict", record.get("status")) if isinstance(record, dict) else None
+        values = [value for value in (status_scores.get(name), observed_scores.get(name)) if value is not None]
+        score = max(values, default=None)
+        if score == 1:
+            states[name] = "FULL"
+        elif verdict in ("FAIL", "FAILED") and (score is None or score <= 0):
+            states[name] = "FAILED"
+        elif verdict in ("PENDING", "NOT_ATTEMPTED") and (score is None or score <= 0):
+            states[name] = "NOT_ATTEMPTED"
+        elif score is not None:
+            states[name] = "PARTIAL"
+        else:
+            states[name] = "UNKNOWN"
+    return states
 
 
 def _kind_pool_size(record: Any) -> int | None:
@@ -978,7 +1101,7 @@ def _kind_pool_size(record: Any) -> int | None:
 def _score_kind(
     client: JuryClient, kind: str, pool_size: int, known: dict[str, float | int | None],
     solver: Path, package: Path, api_key: str, rows: list[dict[str, Any]],
-    *, named_test: str | None = None,
+    *, named_test: str | None = None, unknown_score: frozenset[str] = frozenset(),
 ) -> None:
     attempted: set[str] = set()
     attempts = 1 if named_test else min(48, max(pool_size + 4, pool_size * 3))
@@ -992,7 +1115,10 @@ def _score_kind(
         elif len(known) < pool_size:
             requested = None
         else:
-            remaining = sorted(test for test, score in known.items() if score != 1 and test not in attempted)
+            remaining = sorted(
+                test for test, score in known.items()
+                if score != 1 and test not in attempted and test not in unknown_score
+            )
             if not remaining:
                 break
             requested = remaining[0]
@@ -1006,7 +1132,7 @@ def _score_kind(
         test = task["test"]
         if test not in known:
             known[test] = None
-        if known[test] == 1 or test in attempted:
+        if known[test] == 1 or test in attempted or (not named_test and test in unknown_score):
             print("skipped already covered:", kind, test)
             continue
         attempted.add(test)
@@ -1031,6 +1157,8 @@ def _score_kind(
             "solver_wall_seconds": response["solver_wall_seconds"],
             "cycle_wall_seconds": response["client_wall_seconds"],
         })
+        if kind == "K3" and isinstance(response.get("solver_diagnostics"), dict):
+            rows[-1]["solver_diagnostics"] = response["solver_diagnostics"]
     print("coverage:", kind, "observed", len(known), "of", pool_size,
           "perfect", sum(value == 1 for value in known.values()))
 
@@ -1072,6 +1200,7 @@ def command_score(args: argparse.Namespace) -> int:
     catalog = client.kinds()
     selected = ACTIVE_KINDS if args.kind == "all" else (args.kind,)
     rows: list[dict[str, Any]] = []
+    observed_by_kind: dict[str, dict[str, float | int | None]] = {}
     report_path = args.report or (
         REPOSITORY_ROOT / ".jury-results"
         / f"score-{dt.datetime.now(dt.timezone.utc):%Y%m%dT%H%M%S%fZ}.json"
@@ -1082,8 +1211,16 @@ def command_score(args: argparse.Namespace) -> int:
             if count is None:
                 print("category absent from /kinds:", kind)
                 continue
-            _score_kind(client, kind, count, _scores_from_status(status, kind),
-                        solver, package, api_key, rows, named_test=args.test)
+            known = _scores_from_status(status, kind)
+            observed_by_kind[kind] = known
+            unknown = frozenset(
+                name for name, state in _status_test_states(status, kind, known).items()
+                if state == "UNKNOWN"
+            )
+            _score_kind(
+                client, kind, count, known, solver, package, api_key, rows,
+                named_test=args.test, unknown_score=unknown,
+            )
             status = client.status()
             _require_teami_status(status)
             if _preview(status) == MAX_PREVIEW_POINTS:
@@ -1098,9 +1235,13 @@ def command_score(args: argparse.Namespace) -> int:
                 print("saved sanitized report:", report_path)
     _print_status(status)
     for kind in selected:
-        known = _scores_from_status(status, kind)
-        if known:
-            print("remaining:", kind, [name for name, score in sorted(known.items()) if score != 1])
+        states = _status_test_states(status, kind, observed_by_kind.get(kind, {}))
+        if states:
+            print("remaining:", kind, [name for name, state in states.items() if state in (
+                "PARTIAL", "FAILED", "NOT_ATTEMPTED",
+            )])
+            if any(state == "UNKNOWN" for state in states.values()):
+                print("score not confirmed:", kind, [name for name, state in states.items() if state == "UNKNOWN"])
     return 0 if _preview(status) == MAX_PREVIEW_POINTS or args.kind != "all" else 1
 
 

@@ -17,13 +17,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** Candidate home/away patterns for an even single round robin. */
+/** Candidate first-leg home/away patterns for even round-robin leagues. */
 final class AlternatingPatterns {
   private AlternatingPatterns() {}
 
   static void constrain(RoundModel compiled, int anchorParity) {
-    int rounds = compiled.homes.length;
-    int teams = rounds + 1;
+    int teams = compiled.homes[0].length;
+    int rounds = teams - 1;
     int[] unrestricted = new int[teams];
     Arrays.fill(unrestricted, (1 << teams) - 1);
     constrain(
@@ -53,7 +53,8 @@ final class AlternatingPatterns {
       }
       compiled.model.addExactlyOne(occupants);
     }
-    for (int round = 0; round < compiled.homes.length; round++) {
+    // The full model reverses these first-leg homes in the mirrored rounds.
+    for (int round = 0; round < n - 1; round++) {
       compiled.checkDeadline();
       for (int team = 0; team < n; team++) {
         var host = LinearExpr.newBuilder();
@@ -95,7 +96,7 @@ final class AlternatingPatterns {
             if (!seen.add(signature)) {
               continue;
             }
-            int breaks = totalBreaks(changed, rounds);
+            int breaks = totalBreaks(changed, rounds, problem.mirrored());
             if (breaks > ceiling) {
               continue;
             }
@@ -136,10 +137,15 @@ final class AlternatingPatterns {
     return true;
   }
 
-  private static int totalBreaks(int[] masks, int rounds) {
+  private static int totalBreaks(int[] masks, int rounds, boolean mirrored) {
     int transitions = (1 << (rounds - 1)) - 1;
     return Arrays.stream(masks)
-        .map(mask -> rounds - 1 - Integer.bitCount((mask ^ (mask >>> 1)) & transitions))
+        .map(
+            mask -> {
+              int firstLeg = rounds - 1 - Integer.bitCount((mask ^ (mask >>> 1)) & transitions);
+              int boundary = (mask ^ (mask >>> (rounds - 1))) & 1;
+              return mirrored ? 2 * firstLeg + boundary : firstLeg;
+            })
         .sum();
   }
 
@@ -171,7 +177,7 @@ final class AlternatingPatterns {
 
   private record PairRule(int first, int second, int matchBit) {
     boolean accepts(int a, int b) {
-      return matchBit == 0 ? (a & b) == 0 : ((a ^ b) & matchBit) != 0;
+      return matchBit == 0 ? (a & b) == 0 : ((a ^ b) & matchBit) == matchBit;
     }
   }
 
@@ -180,8 +186,12 @@ final class AlternatingPatterns {
     private final int[] mustHost;
     private final int[] cannotHost;
     private final List<PairRule> pairs = new ArrayList<>();
+    private final int leg;
+    private final boolean mirrored;
 
     Profile(RoundOnlyProblem problem) {
+      leg = problem.roundsPerLeg();
+      mirrored = problem.mirrored();
       List<TeamId> teams =
           problem.teamIds().stream().sorted(Comparator.comparing(TeamId::value)).toList();
       mustHost = new int[teams.size()];
@@ -196,9 +206,8 @@ final class AlternatingPatterns {
           case RoundRestriction.Tv tv -> addTv(tv.pick());
           case RoundRestriction.SecurityPair pair -> addPair(pair.pair());
           case RoundRestriction.HomeWindow window -> {
-            int[] required = window.required() ? mustHost : cannotHost;
             for (int r : window.rounds()) {
-              required[index.get(window.team())] |= 1 << (r - 1);
+              requireVenue(index.get(window.team()), r, window.required());
             }
           }
           default -> {
@@ -211,18 +220,28 @@ final class AlternatingPatterns {
     private void addTv(TelevisionPick pick) {
       int i = index.get(pick.firstTeamId());
       int j = index.get(pick.secondTeamId());
-      int bit = 1 << (pick.roundNumber() - 1);
+      int bit = 1 << ((pick.roundNumber() - 1) % leg);
       if (pick.homeTeamId().isPresent()) {
         int home = index.get(pick.homeTeamId().get());
-        mustHost[home] |= bit;
-        cannotHost[home == i ? j : i] |= bit;
+        requireVenue(home, pick.roundNumber(), true);
+        requireVenue(home == i ? j : i, pick.roundNumber(), false);
       } else {
         pairs.add(new PairRule(i, j, bit));
       }
     }
 
     private void addPair(SameRoundHomeConflict pair) {
-      pairs.add(new PairRule(index.get(pair.firstTeamId()), index.get(pair.secondTeamId()), 0));
+      // In a mirrored season the pair can be neither two hosts nor two visitors.
+      int oppositeVenues = mirrored ? (1 << leg) - 1 : 0;
+      pairs.add(
+          new PairRule(
+              index.get(pair.firstTeamId()), index.get(pair.secondTeamId()), oppositeVenues));
+    }
+
+    private void requireVenue(int team, int round, boolean home) {
+      boolean firstLegHome = mirrored && round > leg ? !home : home;
+      int[] required = firstLegHome ? mustHost : cannotHost;
+      required[team] |= 1 << ((round - 1) % leg);
     }
 
     int[] domains(int[] patterns, int rounds, int maximumStreak) {
@@ -230,7 +249,7 @@ final class AlternatingPatterns {
       int[] domains = new int[n];
       for (int slot = 0; slot < n; slot++) {
         int pattern = patterns[slot];
-        if (!streakAllowed(pattern, rounds, maximumStreak)) {
+        if (!streakAllowed(pattern, rounds, maximumStreak, mirrored)) {
           return null;
         }
         for (int team = 0; team < n; team++) {
@@ -277,13 +296,20 @@ final class AlternatingPatterns {
       return supported;
     }
 
-    private static boolean streakAllowed(int pattern, int rounds, int maximum) {
+    private static boolean streakAllowed(int pattern, int rounds, int maximum, boolean mirrored) {
       int streak = 1;
       for (int r = 1; r < rounds; r++) {
         streak = (((pattern >>> r) ^ (pattern >>> (r - 1))) & 1) == 0 ? streak + 1 : 1;
         if (streak > maximum) {
           return false;
         }
+      }
+      if (mirrored && ((pattern ^ (pattern >>> (rounds - 1))) & 1) != 0) {
+        int firstRun = 1;
+        while (firstRun < rounds && ((pattern ^ (pattern >>> firstRun)) & 1) == 0) {
+          firstRun++;
+        }
+        return streak + firstRun <= maximum;
       }
       return true;
     }

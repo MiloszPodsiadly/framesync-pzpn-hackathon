@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import random
@@ -71,26 +72,31 @@ def runner_command(launcher: Path, input_path: Path, output_path: Path) -> list[
 def docker_command(
     image: str, input_path: Path, output_path: Path, *, measure_peak: bool = False,
     workers: int | None = None, budget_millis: int | None = None, seed: int | None = None,
-    temporary_directory: Path | None = None,
+    temporary_directory: Path | None = None, bounded_tmp: bool = False, bounded_result: bool = False,
 ) -> tuple[list[str], str]:
     name = "framesync-check-" + uuid.uuid4().hex[:16]
     if input_path.name != "data.json":
         raise ValueError("use a staged input named data.json for the isolated container mount")
     if os.name != "nt":
         output_path.parent.chmod(0o777)
-    if temporary_directory is None:
-        temporary_directory = output_path.parent / "tmp"
-    temporary_directory.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        temporary_directory.chmod(0o777)
     command = [
         "docker", "run", "--rm", "--name", name, "--network", "none", "--read-only",
         "--user", "10000:10000", "--cpus=2", "--memory=1g", "--memory-swap=1g",
         "--pids-limit=128",
         "--mount", f"type=bind,source={input_path},target=/task/data.json,readonly",
-        "--mount", f"type=bind,source={output_path.parent},target=/result",
-        "--mount", f"type=bind,source={temporary_directory},target=/tmp",
     ]
+    if bounded_result:
+        command.extend(["--tmpfs", "/result:rw,noexec,nosuid,nodev,size=4m,mode=1777"])
+    else:
+        command.extend(["--mount", f"type=bind,source={output_path.parent},target=/result"])
+    if bounded_tmp:
+        command.extend(["--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777"])
+    else:
+        temporary_directory = temporary_directory or output_path.parent / "tmp"
+        temporary_directory.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            temporary_directory.chmod(0o777)
+        command.extend(["--mount", f"type=bind,source={temporary_directory},target=/tmp"])
     arguments = ["--input", "/task/data.json", "--output", f"/result/{output_path.name}"]
     java_options = []
     if workers is not None:
@@ -101,18 +107,26 @@ def docker_command(
         command.extend(["--env", "JAVA_TOOL_OPTIONS=" + " ".join(java_options)])
     if budget_millis is not None:
         arguments.extend(["--budget-millis", str(budget_millis)])
-    if measure_peak:
+    if measure_peak or bounded_result:
         inspect = subprocess.run(
             ["docker", "image", "inspect", "--format", "{{json .Config.Entrypoint}}", image],
             check=True, capture_output=True, text=True, timeout=10,
         )
         entrypoint = shlex.join(json.loads(inspect.stdout))
-        wrapper = (
-            entrypoint + ' "$@"; result=$?; '
-            'if [ -r /sys/fs/cgroup/memory.peak ]; then '
-            'printf "framesync-container memory_peak_bytes=%s\\n" "$(cat /sys/fs/cgroup/memory.peak)" >&2; '
-            'fi; exit "$result"'
-        )
+        wrapper = entrypoint + ' "$@"; result=$?; '
+        if measure_peak:
+            wrapper += (
+                'if [ -r /sys/fs/cgroup/memory.peak ]; then '
+                'printf "framesync-container memory_peak_bytes=%s\\n" "$(cat /sys/fs/cgroup/memory.peak)" >&2; fi; '
+            )
+        if bounded_result:
+            result_path = shlex.quote(f"/result/{output_path.name}")
+            wrapper += (
+                f'if [ -f {result_path} ]; then '
+                'printf "framesync-container result_base64=" >&2; '
+                f'base64 -w0 {result_path} >&2; printf "\\n" >&2; fi; '
+            )
+        wrapper += 'exit "$result"'
         return command + ["--entrypoint", "/bin/sh", image, "-c", wrapper, "measure", *arguments], name
     return command + [image, *arguments], name
 
@@ -429,6 +443,8 @@ def run_case(
     workers: int | None = None,
     budget_millis: int | None = None,
     seed: int | None = None,
+    bounded_tmp: bool = False,
+    bounded_result: bool = False,
 ) -> dict[str, Any]:
     if image:
         CONTAINER_SCRATCH.mkdir(parents=True, exist_ok=True)
@@ -442,12 +458,10 @@ def run_case(
             shutil.copyfile(input_path, staged_input)
             output_path = scratch / "output" / "result.json"
             output_path.parent.mkdir()
-            temporary_directory = scratch / "tmp"
-            temporary_directory.mkdir()
             command, name = docker_command(
                 image, staged_input, output_path, measure_peak=measure_peak,
                 workers=workers, budget_millis=budget_millis, seed=seed,
-                temporary_directory=temporary_directory,
+                temporary_directory=scratch / "tmp", bounded_tmp=bounded_tmp, bounded_result=bounded_result,
             )
         else:
             output_path = scratch / "result.json"
@@ -462,6 +476,15 @@ def run_case(
             container_name=name,
             stop_after_result=stop_after_result,
         )
+        if bounded_result:
+            match = re.search(rb"(?m)^framesync-container result_base64=([a-zA-Z0-9+/=]+)\r?$", solver["stderr"])
+            if match:
+                solver["stderr"] = solver["stderr"][:match.start()] + solver["stderr"][match.end():]
+                if len(match[1]) <= 4 * ((MAX_OUTPUT_BYTES + 2) // 3):
+                    try:
+                        output_path.write_bytes(base64.b64decode(match[1], validate=True))
+                    except ValueError:
+                        pass
         report, validator_error, validator_exit_code = validate_case(
             package_root,
             input_path,
@@ -488,7 +511,7 @@ def run_case(
     publications = re.findall(rb"(?m)^framesync-offline status=\S+ elapsed_ms=([0-9.]+)", solver["stderr"])
     phases = [
         line.decode("ascii")
-        for line in re.findall(rb"(?m)^framesync-offline ((?:phase=|timing ).*)$", solver["stderr"])
+        for line in re.findall(rb"(?m)^framesync-offline ((?:phase=|timing |model_invalid=).*)$", solver["stderr"])
     ]
     return {
         "test": test_name,
@@ -504,6 +527,7 @@ def run_case(
         ),
         "elapsed_seconds": report.get("elapsed_seconds"),
         "last_atomic_result_java_ms": float(publications[-1]) if publications else None,
+        "first_atomic_result_java_ms": float(publications[0]) if publications else None,
         "search_phases": phases,
         "breaks": report.get("breaks"),
         "changed_matches": report.get("changed_matches"),
@@ -535,6 +559,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--launcher", type=Path, default=DEFAULT_LAUNCHER)
     parser.add_argument("--image", help="run the final Docker image in an isolated container per case")
     parser.add_argument("--measure-peak", action="store_true", help="read the final image cgroup peak")
+    parser.add_argument("--bounded-tmp", action="store_true", help="mount a 64 MiB non-executable /tmp in Docker")
+    parser.add_argument("--bounded-result", action="store_true", help="use a 4 MiB result mount and capture its final file at exit")
     parser.add_argument("--workers", type=int, choices=(1, 2), help="CP-SAT workers for Docker benchmarks")
     parser.add_argument("--seed", type=int, help="deterministic CP-SAT random seed for Docker benchmarks")
     parser.add_argument("--budget-millis", type=int, help="trusted JVM budget for the file protocol")
@@ -566,8 +592,10 @@ def main(argv: list[str] | None = None) -> int:
         cases = [case for case in cases if case[0] == args.test]
         if not cases:
             parser.error("--test is not in the selected suite")
-    if (args.measure_peak or args.workers or args.seed is not None) and not args.image:
-        parser.error("--measure-peak, --workers and --seed require --image")
+    if (args.measure_peak or args.bounded_tmp or args.bounded_result or args.workers or args.seed is not None) and not args.image:
+        parser.error("--measure-peak, --bounded-tmp, --bounded-result, --workers and --seed require --image")
+    if args.bounded_result and args.stop_after_result:
+        parser.error("--bounded-result requires the container to exit normally to export its file")
     if args.seed is not None and args.seed < 0:
         parser.error("--seed must be non-negative")
     if args.budget_millis is not None and not 1 <= args.budget_millis <= 58000:
@@ -612,6 +640,8 @@ def main(argv: list[str] | None = None) -> int:
             args.workers,
             budget_millis,
             args.seed,
+            args.bounded_tmp,
+            args.bounded_result,
         )
         result["scored"] = input_data.get("scored", [])
         result["seed"] = args.seed if args.seed is not None else 2027
@@ -627,7 +657,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"{test_name}_relabel_{variant + 1}", package_root, launcher, transformed,
                     expected_path, timeout, target, working_directory, args.image, args.measure_peak,
                     args.stop_after_result,
-                    args.workers, budget_millis, args.seed,
+                    args.workers, budget_millis, args.seed, args.bounded_tmp, args.bounded_result,
                 )
             probes.append(probe)
             print(json.dumps(probe, ensure_ascii=False, sort_keys=True))
@@ -656,6 +686,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.workers,
                 budget_for_timeout(args.timeout_seconds, args.budget_millis),
                 args.seed,
+                args.bounded_tmp,
+                args.bounded_result,
             )
         probes.append(probe)
         print(json.dumps(probe, ensure_ascii=False, sort_keys=True))

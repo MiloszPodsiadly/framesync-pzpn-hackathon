@@ -12,6 +12,7 @@ import com.google.ortools.sat.Constraint;
 import com.google.ortools.sat.CpModel;
 import com.google.ortools.sat.LinearExpr;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -22,12 +23,19 @@ import java.util.function.Predicate;
 
 /** Builds the round model with one set of directed match variables for a mirrored season. */
 final class RoundModel {
+  @FunctionalInterface
+  interface MatchSlots {
+    boolean allows(int round, TeamId first, TeamId second);
+  }
+
   final CpModel model = new CpModel();
   private final List<TeamId> teams;
   private final Map<TeamId, Integer> index = new HashMap<>();
   private final int rounds;
   private final int leg;
   private final BoolVar[][][] matches;
+  private final int omittedMatchIndex;
+  private final BitSet fixedMatchIndices = new BitSet();
   final BoolVar[][] homes;
   final BoolVar[][] aways;
   final Map<String, BoolVar> ruleLiterals = new LinkedHashMap<>();
@@ -36,7 +44,7 @@ final class RoundModel {
   private BoolVar currentRule;
 
   RoundModel(
-      RoundOnlyProblem problem, Runnable checkDeadline, CircleRounds fixedRounds, boolean explain) {
+      RoundOnlyProblem problem, Runnable checkDeadline, MatchSlots allowedSlots, boolean explain) {
     this.checkDeadline = checkDeadline;
     teams = problem.teamIds().stream().sorted(Comparator.comparing(TeamId::value)).toList();
     int n = teams.size();
@@ -50,9 +58,10 @@ final class RoundModel {
     matches = new BoolVar[variableRounds][n][n];
     homes = new BoolVar[rounds][n];
     aways = new BoolVar[rounds][n];
-    BoolVar omitted = fixedRounds == null ? null : model.newBoolVar("");
+    BoolVar omitted = allowedSlots == null ? null : model.newBoolVar("");
+    omittedMatchIndex = omitted == null ? -1 : omitted.getIndex();
     if (omitted != null) {
-      model.addEquality(omitted, 0);
+      fixMatch(omitted, false);
     }
     for (int r = 0; r < variableRounds; r++) {
       checkDeadline.run();
@@ -60,7 +69,7 @@ final class RoundModel {
         for (int j = 0; j < n; j++) {
           if (i != j) {
             matches[r][i][j] =
-                fixedRounds == null || fixedRounds.round(teams.get(i), teams.get(j)) == r
+                allowedSlots == null || allowedSlots.allows(r, teams.get(i), teams.get(j))
                     ? model.newBoolVar("")
                     : omitted;
           }
@@ -96,7 +105,7 @@ final class RoundModel {
         for (int away = 0; away < teams.size(); away++) {
           if (home != away) {
             var assignment = new RoundMatchAssignment(teams.get(home), teams.get(away), round);
-            model.addEquality(match(round - 1, home, away), previous.contains(assignment) ? 1 : 0);
+            fixMatch(match(round - 1, home, away), previous.contains(assignment));
           }
         }
       }
@@ -208,9 +217,7 @@ final class RoundModel {
     TeamId second = pick.secondTeamId();
     if (pick.homeTeamId().isPresent()) {
       TeamId host = pick.homeTeamId().get();
-      guard(
-          model.addEquality(
-              match(r, index.get(host), index.get(host.equals(first) ? second : first)), 1));
+      fixMatch(match(r, index.get(host), index.get(host.equals(first) ? second : first)), true);
     } else {
       guard(model.addEquality(occurrences(index.get(first), index.get(second), r, r + 1), 1));
     }
@@ -280,6 +287,13 @@ final class RoundModel {
     }
   }
 
+  private void fixMatch(BoolVar variable, boolean value) {
+    guard(model.addEquality(variable, value ? 1 : 0));
+    if (currentRule == null) {
+      fixedMatchIndices.set(variable.getIndex());
+    }
+  }
+
   private BoolVar match(int round, int home, int away) {
     return mirrored && round >= leg ? matches[round - leg][away][home] : matches[round][home][away];
   }
@@ -309,21 +323,30 @@ final class RoundModel {
     if (schedule.isEmpty()) {
       return;
     }
-    Set<Integer> selected = new java.util.HashSet<>();
+    BitSet selected = new BitSet();
+    boolean partial = false;
     for (RoundMatchAssignment game : schedule) {
-      if (mirrored && game.roundNumber() > leg) {
-        continue;
+      int variableIndex = match(game).getIndex();
+      if (variableIndex == omittedMatchIndex) {
+        partial = true;
+      } else {
+        selected.set(variableIndex);
       }
-      BoolVar variable =
-          match(game.roundNumber() - 1, index.get(game.homeTeamId()), index.get(game.awayTeamId()));
-      selected.add(variable.getIndex());
     }
+    // When the incumbent uses other rounds, only its compatible games are informative.
+    BitSet visited = (BitSet) fixedMatchIndices.clone();
     for (BoolVar[][] round : matches) {
       checkDeadline.run();
       for (BoolVar[] opponents : round) {
         for (BoolVar variable : opponents) {
-          if (variable != null) {
-            model.addHint(variable, selected.contains(variable.getIndex()));
+          if (variable == null) {
+            continue;
+          }
+          int variableIndex = variable.getIndex();
+          boolean played = selected.get(variableIndex);
+          if (!visited.get(variableIndex) && (played || !partial)) {
+            model.addHint(variable, played);
+            visited.set(variableIndex);
           }
         }
       }
@@ -340,7 +363,15 @@ final class RoundModel {
       checkDeadline.run();
       if (previous.roundNumber() > context.playedRounds()
           && !movableAssignments.contains(previous)) {
-        model.addEquality(match(previous), 1);
+        fixMatch(match(previous), true);
+      }
+    }
+  }
+
+  void retainOrientationsOutside(BreakNeighborhood neighborhood, List<RoundMatchAssignment> games) {
+    for (var game : games) {
+      if (game.roundNumber() <= leg && !neighborhood.movesRound(game.roundNumber() - 1)) {
+        fixMatch(match(game), true);
       }
     }
   }

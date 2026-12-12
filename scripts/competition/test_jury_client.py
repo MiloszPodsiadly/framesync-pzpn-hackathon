@@ -14,7 +14,7 @@ from typing import Any
 
 from jury import ACTIVE_KINDS, MAX_PREVIEW_POINTS, JuryClient, JuryError, output_status, run_solver_process
 from jury import DEFAULT_PACKAGE_ROOT, _base_tests, _kind_pool_size, _safe_message, _score_kind
-from jury import _scores_from_status, _validate_feasible
+from jury import _k3_diagnostics, _scores_from_status, _status_test_states, _validate_feasible
 from jury import task_budget_profile, task_deadline, task_request_deadline
 
 
@@ -371,6 +371,51 @@ class JuryClientTests(unittest.TestCase):
         client.task.assert_not_called()
         self.assertEqual(_safe_message("key/a token+b token%2Bb", "key/a", "token+b"),
                          "[redacted] [redacted] [redacted]")
+
+    def test_scored_status_retains_observed_scores_and_reports_unknown_separately(self) -> None:
+        status = {"tests": {"K3": {
+            "K3_p01": {"verdict": "PASS"},
+            "K3_p02": {"conditions": {"K3": {"score": 0.6, "best_score": 0.8}}},
+            "K3_p03": {"status": "FAILED"},
+            "K3_p04": {"status": "PENDING", "score": 0},
+            "K3_p05": {"verdict": "PASS"},
+        }}}
+        self.assertEqual(_scores_from_status(status, "K3")["K3_p02"], 0.8)
+        self.assertEqual(_status_test_states(status, "K3", {"K3_p01": 1}), {
+            "K3_p01": "FULL", "K3_p02": "PARTIAL", "K3_p03": "FAILED",
+            "K3_p04": "NOT_ATTEMPTED", "K3_p05": "UNKNOWN",
+        })
+        client = mock.Mock()
+        _score_kind(client, "K3", 1, {"K3_p05": None}, Path("solver"), Path("package"),
+                    "test-key", [], unknown_score=frozenset({"K3_p05"}))
+        client.task.assert_not_called()
+
+    def test_k3_diagnostics_allow_only_selected_numeric_fields_and_known_phases(self) -> None:
+        stderr = b"\n".join((
+            b"framesync-offline status=FEASIBLE elapsed_ms=923.5",
+            b"framesync-offline phase=pattern-filter phase_ms=52 candidates=11",
+            b"framesync-offline phase=full-optimization phase_ms=423 status=FEASIBLE breaks=62",
+            b"framesync-offline timing RoundSolverTiming[nativeInitialization=PT0.03S, "
+            b"modelBuild=PT0.15S, search=PT0.92S, total=PT1.10S]",
+            b"framesync-offline objective_bound=44.0",
+            b"framesync-offline phase=private-token phase_ms=52 status=FEASIBLE breaks=62",
+            b"framesync-offline model_invalid=private-token",
+        ))
+        result = _k3_diagnostics(
+            {"teams": list(range(24)), "legs": 2, "tv_picks": [{}], "token": "private-token"},
+            {"penalties": {"breaks": 62}},
+            {"stderr": stderr, "budget_millis": 16100, "first_atomic_result_seconds": 0.91},
+            16.3, 0.23, 0.1, 0.25,
+        )
+        self.assertEqual(result["rounds"], 46)
+        self.assertEqual(result["constraints"]["tv_picks"], 1)
+        self.assertEqual(result["final_breaks"], 62)
+        self.assertEqual(result["first_atomic_result_seconds"], 0.91)
+        self.assertEqual(result["last_atomic_result_millis"], 923.5)
+        self.assertEqual(result["objective_bound"], 44.0)
+        self.assertEqual(result["native_initialization_seconds"], 0.03)
+        self.assertEqual([item["phase"] for item in result["phases"]], ["pattern-filter", "full-optimization"])
+        self.assertNotIn("private-token", json.dumps(result))
 
 
 if __name__ == "__main__":
