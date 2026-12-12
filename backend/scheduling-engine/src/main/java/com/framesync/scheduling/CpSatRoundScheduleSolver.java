@@ -18,6 +18,8 @@ import com.google.ortools.sat.CpSolver;
 import com.google.ortools.sat.CpSolverSolutionCallback;
 import com.google.ortools.sat.CpSolverStatus;
 import java.time.Duration;
+import java.util.BitSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -31,7 +33,12 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     LEGACY,
     CONTINUOUS,
     ADAPTIVE,
-    QUARTERS
+    QUARTERS,
+    PROBE_MINIMIZE;
+
+    boolean quarterStart() {
+      return this == QUARTERS || this == PROBE_MINIMIZE;
+    }
   }
 
   public CpSatRoundScheduleSolver(SolverOptions options) {
@@ -317,7 +324,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     boolean interleave =
         focused
             && policy != ShortBreakPolicy.CONTINUOUS
-            && (policy == ShortBreakPolicy.QUARTERS || patternCandidates > 1)
+            && (policy.quarterStart() || patternCandidates > 1)
             && searchBudget.compareTo(Duration.ofSeconds(5)) > 0;
     boolean tryBreakNeighborhoods =
         !focused
@@ -327,7 +334,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     Duration initialBudget = splitSearch ? searchBudget.dividedBy(3) : searchBudget;
     if (interleave) {
       initialBudget =
-          policy == ShortBreakPolicy.QUARTERS
+          policy.quarterStart()
               ? searchBudget.dividedBy(4)
               : searchBudget.multipliedBy(2).dividedBy(3);
     } else if (!focused && mirroredBreakOptimization) {
@@ -358,7 +365,9 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         && cpStatus != CpSolverStatus.OPTIMAL
         && cpStatus != CpSolverStatus.INFEASIBLE
         && !best.finished()) {
-      if (!best.matches.isEmpty()) {
+      if (policy == ShortBreakPolicy.PROBE_MINIMIZE) {
+        repairBeforeRestart(problem, deadline, best, searchStartedAt, searchBudget);
+      } else if (!best.matches.isEmpty()) {
         Duration compactLimit =
             policy == ShortBreakPolicy.QUARTERS
                 ? searchBudget.dividedBy(4)
@@ -381,7 +390,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         model.model.clearHints();
         model.hint(best.matches);
         solver = newSolver(options.workerCount(), continuationBudget);
-        if (best.matches.isEmpty() || policy == ShortBreakPolicy.QUARTERS) {
+        if (best.matches.isEmpty() || policy.quarterStart()) {
           solver.getParameters().setRandomSeed(options.randomSeed() + 1);
         }
         long continuationStarted = System.nanoTime();
@@ -470,7 +479,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       case "continuous" -> ShortBreakPolicy.CONTINUOUS;
       case "adaptive" -> ShortBreakPolicy.ADAPTIVE;
       case "quarters" -> ShortBreakPolicy.QUARTERS;
-      default -> teams >= 22 ? ShortBreakPolicy.QUARTERS : ShortBreakPolicy.ADAPTIVE;
+      default -> teams >= 22 ? ShortBreakPolicy.PROBE_MINIMIZE : ShortBreakPolicy.ADAPTIVE;
     };
   }
 
@@ -620,7 +629,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       Incumbent best,
       ShortBreakPolicy policy) {
     long started = System.nanoTime();
-    boolean brief = policy == ShortBreakPolicy.QUARTERS;
+    boolean brief = policy.quarterStart();
     Duration generationAllowance =
         brief
             ? share(deadline, 10, Duration.ofMillis(1200))
@@ -762,6 +771,116 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         width = Math.min(width + 2, problem.roundsPerLeg());
       }
     }
+  }
+
+  private void repairBeforeRestart(
+      RoundOnlyProblem problem,
+      RoundScheduleDeadline deadline,
+      Incumbent best,
+      long searchStarted,
+      Duration searchBudget) {
+    long started = System.nanoTime();
+    Duration remaining = available(deadline, searchBudget.minusNanos(started - searchStarted));
+    Duration repair =
+        BreakRepairProgress.localBudget(searchBudget, remaining, !best.matches.isEmpty());
+    if (repair.isZero()) {
+      return;
+    }
+    Duration probe = repair.compareTo(Duration.ofMillis(500)) < 0 ? repair : Duration.ofMillis(500);
+    optimizeFixedFixtures(
+        problem, deadline, best, best.matches, true, best.score.breaks() - 2, probe);
+
+    var progress = new BreakRepairProgress();
+    Set<BitSet> unproductive = new HashSet<>();
+    long stop = started + repair.toNanos();
+    for (int rank = 0; rank < problem.roundsPerLeg() && !best.finished(); rank++) {
+      long phaseStarted = System.nanoTime();
+      Duration slice =
+          progress.nextSlice(available(deadline, Duration.ofNanos(stop - phaseStarted)));
+      if (slice.isZero()) {
+        break;
+      }
+      var neighborhood =
+          BreakNeighborhood.around(
+              problem, best.matches, progress.width(), rank, progress.teamFocused());
+      if (unproductive.contains(neighborhood.rounds())) {
+        continue;
+      }
+      boolean improved =
+          searchRepairSlice(
+              problem,
+              deadline,
+              best,
+              neighborhood,
+              progress.firstAttempt(),
+              phaseStarted,
+              phaseStarted + slice.toNanos());
+      progress.record(improved);
+      if (improved) {
+        unproductive.clear();
+      } else {
+        unproductive.add(neighborhood.rounds());
+      }
+    }
+  }
+
+  private boolean searchRepairSlice(
+      RoundOnlyProblem problem,
+      RoundScheduleDeadline deadline,
+      Incumbent best,
+      BreakNeighborhood neighborhood,
+      boolean retainOrientations,
+      long started,
+      long stop) {
+    String phase = "break-neighborhood-" + neighborhood.rounds().cardinality();
+    int before = best.score.breaks();
+    try {
+      var local =
+          new RoundModel(
+              problem,
+              () -> {
+                if (System.nanoTime() - stop >= 0) {
+                  throw new DeadlineExpiredDuringModelBuild("Focused break repair slice expired");
+                }
+                ensureDeadline(deadline, "building a focused break repair");
+              },
+              neighborhood,
+              false);
+      if (retainOrientations) {
+        local.retainOrientationsOutside(neighborhood, best.matches);
+      }
+      var breaks = RoundObjective.addEvenBreaks(local, problem, before - 2);
+      local.hint(best.matches);
+      Duration budget = available(deadline, Duration.ofNanos(stop - System.nanoTime()));
+      if (budget.isZero()) {
+        return false;
+      }
+      var status = solveModel(local, newSolver(options.workerCount(), budget), best);
+      tracePhase(phase, started, status, best);
+      long refineStarted = System.nanoTime();
+      if (best.score.breaks() < before
+          && !best.finished()
+          && refineStarted - started < Duration.ofMillis(220).toNanos()
+          && stop - refineStarted >= Duration.ofMillis(120).toNanos()) {
+        local.model.addLessOrEqual(breaks, best.score.breaks());
+        local.model.minimize(breaks);
+        local.model.clearHints();
+        local.hint(best.matches);
+        long refinementStop = Math.min(stop, refineStarted + Duration.ofMillis(250).toNanos());
+        Duration refinement =
+            available(deadline, Duration.ofNanos(refinementStop - System.nanoTime()));
+        if (refinement.isPositive()) {
+          tracePhase(
+              phase,
+              refineStarted,
+              solveModel(local, newSolver(options.workerCount(), refinement), best),
+              best);
+        }
+      }
+    } catch (DeadlineExpiredDuringModelBuild ignored) {
+      tracePhase(phase, started, CpSolverStatus.UNKNOWN, best);
+    }
+    return best.score.breaks() < before;
   }
 
   private Duration searchRepairNeighborhoods(

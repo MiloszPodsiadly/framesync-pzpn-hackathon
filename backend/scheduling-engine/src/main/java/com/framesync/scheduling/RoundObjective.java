@@ -118,7 +118,8 @@ final class RoundObjective {
         && !quality.balanceLegHalves();
   }
 
-  static void addEvenBreaks(RoundModel roundModel, RoundOnlyProblem problem, Integer ceiling) {
+  static LinearExpr addEvenBreaks(
+      RoundModel roundModel, RoundOnlyProblem problem, Integer ceiling) {
     CpModel model = roundModel.model;
     var homes = roundModel.homes;
     int last = problem.roundsPerLeg() - 1;
@@ -137,12 +138,14 @@ final class RoundObjective {
         totalBreaks.add(boundary);
       }
     }
-    model.addGreaterOrEqual(totalBreaks, minimumBreakLowerBound(problem));
+    LinearExpr breaks = totalBreaks.build();
+    model.addGreaterOrEqual(breaks, minimumBreakLowerBound(problem));
     if (ceiling == null) {
-      model.minimize(totalBreaks);
+      model.minimize(breaks);
     } else {
-      model.addLessOrEqual(totalBreaks, ceiling);
+      model.addLessOrEqual(breaks, ceiling);
     }
+    return breaks;
   }
 
   /** At most two teams can alternate venues throughout a leg because every pair must meet. */
