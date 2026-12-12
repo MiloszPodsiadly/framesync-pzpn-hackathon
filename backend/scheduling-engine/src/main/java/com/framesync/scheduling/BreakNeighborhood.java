@@ -16,6 +16,15 @@ record BreakNeighborhood(Map<TeamId, Integer> index, int[][] original, BitSet ro
     implements RoundModel.MatchSlots {
   static BreakNeighborhood around(
       RoundOnlyProblem problem, List<RoundMatchAssignment> incumbent, int width, int rankOffset) {
+    return around(problem, incumbent, width, rankOffset, false);
+  }
+
+  static BreakNeighborhood around(
+      RoundOnlyProblem problem,
+      List<RoundMatchAssignment> incumbent,
+      int width,
+      int rankOffset,
+      boolean teamFocused) {
     int teamCount = problem.teamIds().size();
     int leg = problem.roundsPerLeg();
     int seasonRounds = problem.roundNumbers().size();
@@ -37,11 +46,27 @@ record BreakNeighborhood(Map<TeamId, Integer> index, int[][] original, BitSet ro
       }
     }
     int[] pressure = new int[leg];
+    byte[] mostBreaks = null;
+    int most = 0;
     for (byte[] sequence : venues) {
+      int teamBreaks = 0;
       for (int round = 1; round < seasonRounds; round++) {
         if (sequence[round] != 0 && sequence[round] == sequence[round - 1]) {
           pressure[(round - 1) % leg] += 2;
           pressure[round % leg] += 2;
+          teamBreaks++;
+        }
+      }
+      if (teamBreaks > most) {
+        most = teamBreaks;
+        mostBreaks = sequence;
+      }
+    }
+    if (teamFocused && mostBreaks != null) {
+      for (int round = 1; round < seasonRounds; round++) {
+        if (mostBreaks[round] != 0 && mostBreaks[round] == mostBreaks[round - 1]) {
+          pressure[(round - 1) % leg] += 8;
+          pressure[round % leg] += 8;
         }
       }
     }

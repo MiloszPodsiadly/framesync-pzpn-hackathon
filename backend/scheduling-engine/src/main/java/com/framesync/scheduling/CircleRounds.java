@@ -1,6 +1,7 @@
 package com.framesync.scheduling;
 
 import com.framesync.domain.Ids.TeamId;
+import com.framesync.domain.RoundMatchAssignment;
 import com.framesync.domain.RoundOnlyProblem;
 import com.framesync.domain.RoundRestriction;
 import com.framesync.domain.RoundRobinFormat;
@@ -28,7 +29,29 @@ record CircleRounds(Map<TeamId, Integer> positions, int[] roundByFactor) {
     return roundByFactor[factor(positions.get(first), positions.get(second), roundByFactor.length)];
   }
 
+  List<RoundMatchAssignment> fixtures(RoundOnlyProblem problem) {
+    List<TeamId> teams = problem.teamIds();
+    int leg = problem.roundsPerLeg();
+    var fixtures = new ArrayList<RoundMatchAssignment>();
+    for (int first = 0; first < teams.size() - 1; first++) {
+      TeamId a = teams.get(first);
+      for (int second = first + 1; second < teams.size(); second++) {
+        TeamId b = teams.get(second);
+        int r = round(a, b) + 1;
+        fixtures.add(new RoundMatchAssignment(a, b, r));
+        if (problem.mirrored()) {
+          fixtures.add(new RoundMatchAssignment(b, a, r + leg));
+        }
+      }
+    }
+    return fixtures;
+  }
+
   static List<CircleRounds> candidates(RoundOnlyProblem problem, int seed) {
+    return candidates(problem, seed, () -> {});
+  }
+
+  static List<CircleRounds> candidates(RoundOnlyProblem problem, int seed, Runnable checkDeadline) {
     if (problem.format() == RoundRobinFormat.DOUBLE && !problem.mirrored()) {
       return List.of();
     }
@@ -38,6 +61,7 @@ record CircleRounds(Map<TeamId, Integer> positions, int[] roundByFactor) {
     List<TeamId> roster = new ArrayList<>(problem.teamIds());
     List<CircleRounds> candidates = new ArrayList<>();
     for (int attempt = 0; attempt < 96 && candidates.size() < 3; attempt++) {
+      checkDeadline.run();
       if (attempt != 0) {
         Collections.shuffle(roster, random);
       }
@@ -69,6 +93,29 @@ record CircleRounds(Map<TeamId, Integer> positions, int[] roundByFactor) {
       candidates.add(new CircleRounds(positions, roundByFactor));
     }
     return candidates;
+  }
+
+  Optional<CircleRounds> exchangeFreeRounds(RoundOnlyProblem problem, int seed) {
+    boolean[] pinned = new boolean[roundByFactor.length];
+    for (var pick : televisionPicks(problem)) {
+      pinned[(pick.roundNumber() - 1) % pinned.length] = true;
+    }
+    List<Integer> free = new ArrayList<>();
+    for (int factor = 0; factor < roundByFactor.length; factor++) {
+      if (!pinned[roundByFactor[factor]]) {
+        free.add(factor);
+      }
+    }
+    if (free.size() < 2) {
+      return Optional.empty();
+    }
+    int[] varied = roundByFactor.clone();
+    int first = Math.floorMod(seed, free.size() - 1);
+    int a = free.get(first);
+    int b = free.get(first + 1);
+    varied[a] = roundByFactor[b];
+    varied[b] = roundByFactor[a];
+    return Optional.of(new CircleRounds(positions, varied));
   }
 
   /** Tries to assign the TV rounds to a circle factorization with freely assigned positions. */

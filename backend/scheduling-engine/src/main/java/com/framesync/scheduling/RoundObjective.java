@@ -35,7 +35,7 @@ final class RoundObjective {
       return;
     }
     if (problem.mirrored() && problem.teamIds().size() % 2 == 0 && breaksOnly(quality)) {
-      addEvenMirroredBreaks(roundModel, problem, breakCeiling);
+      addEvenBreaks(roundModel, problem, breakCeiling);
       return;
     }
     int rounds = homes.length;
@@ -118,8 +118,7 @@ final class RoundObjective {
         && !quality.balanceLegHalves();
   }
 
-  private static void addEvenMirroredBreaks(
-      RoundModel roundModel, RoundOnlyProblem problem, Integer ceiling) {
+  static void addEvenBreaks(RoundModel roundModel, RoundOnlyProblem problem, Integer ceiling) {
     CpModel model = roundModel.model;
     var homes = roundModel.homes;
     int last = problem.roundsPerLeg() - 1;
@@ -129,12 +128,14 @@ final class RoundObjective {
       for (int round = 0; round < last; round++) {
         BoolVar breaks = model.newBoolVar("");
         model.addBoolXor(new Literal[] {homes[round][team], homes[round + 1][team], breaks});
-        totalBreaks.addTerm(breaks, 2);
+        totalBreaks.addTerm(breaks, problem.mirrored() ? 2 : 1);
       }
-      // The first home/away value is reversed in the second leg.
-      BoolVar boundary = model.newBoolVar("");
-      model.addBoolXor(new Literal[] {homes[last][team], homes[0][team].not(), boundary});
-      totalBreaks.add(boundary);
+      if (problem.mirrored()) {
+        // The first home/away value is reversed in the second leg.
+        BoolVar boundary = model.newBoolVar("");
+        model.addBoolXor(new Literal[] {homes[last][team], homes[0][team].not(), boundary});
+        totalBreaks.add(boundary);
+      }
     }
     model.addGreaterOrEqual(totalBreaks, minimumBreakLowerBound(problem));
     if (ceiling == null) {

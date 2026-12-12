@@ -3,7 +3,12 @@ package com.framesync.scheduling;
 import java.time.Duration;
 import java.util.Objects;
 
-public record SolverOptions(Duration maxSolveTime, int workerCount, int randomSeed) {
+public record SolverOptions(
+    Duration maxSolveTime, int workerCount, int randomSeed, boolean shortBreakPortfolio) {
+  public SolverOptions(Duration maxSolveTime, int workerCount, int randomSeed) {
+    this(maxSolveTime, workerCount, randomSeed, false);
+  }
+
   public SolverOptions {
     Objects.requireNonNull(maxSolveTime, "maxSolveTime");
     if (maxSolveTime.isZero() || maxSolveTime.isNegative()) {

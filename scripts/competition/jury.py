@@ -723,29 +723,39 @@ def _k3_diagnostics(
     bound = None
     last_result = None
     initialization = model = search = None
+    jvm_budget = response_reserve = None
     stderr = solver.get("stderr")
     if isinstance(stderr, bytes):
         for line in stderr[-32768:].splitlines():
             text = line.decode("ascii", errors="replace")
             phase = re.fullmatch(
-                r"framesync-offline phase=(circle-fit|circle-orientation|initial-feasibility|"
+                r"framesync-offline phase=(circle-fit|circle-orientation|fixed-orientation|initial-feasibility|"
                 r"alternating-template|pattern-filter|pattern-fixtures-\d{1,4}|"
                 r"full-optimization|full-restart|break-cap-\d{1,4}|break-neighborhood-\d{1,2})"
                 r" phase_ms=(\d{1,5})(?: status="
                 r"(OPTIMAL|FEASIBLE|INFEASIBLE|UNKNOWN|MODEL_INVALID))?"
-                r"(?: breaks=(\d{1,5}|-))?(?: candidates=(\d{1,5}))?",
+                r"(?: breaks=(\d{1,5}|-))?(?: candidates=(\d{1,5}))?"
+                r"(?: build_ms=(\d{1,5}) first_ms=(\d{1,5}|-1) improved=([01]))?",
                 text,
             )
             if phase:
-                name, elapsed, status, breaks, candidates = phase.groups()
+                name, elapsed, status, breaks, candidates, build, first, improved = phase.groups()
                 row = {"phase": name, "wall_millis": int(elapsed)}
-                for field, raw in (("breaks", breaks), ("candidates", candidates)):
-                    if raw and raw != "-":
+                for field, raw in (
+                    ("breaks", breaks), ("candidates", candidates),
+                    ("build_millis", build), ("first_incumbent_millis", first),
+                ):
+                    if raw and raw.isdecimal():
                         row[field] = int(raw)
                 if status:
                     row["status"] = status
+                if improved is not None:
+                    row["improved"] = improved == "1"
                 phases.append(row)
                 continue
+            budget = re.fullmatch(r"framesync-offline budget_ms=(\d{1,6}) reserve_ms=(\d{1,6})", text)
+            if budget:
+                jvm_budget, response_reserve = map(int, budget.groups())
             objective = re.fullmatch(r"framesync-offline objective_bound=(-?\d{1,6}(?:\.\d{1,12})?)", text)
             if objective:
                 bound = float(objective[1])
@@ -771,9 +781,12 @@ def _k3_diagnostics(
         "last_atomic_result_millis": last_result,
         "final_breaks": _number(penalties.get("breaks")) if isinstance(penalties, dict) else None,
         "objective_bound": bound,
+        "objective_bound_scope": "global" if bound is not None else None,
         "get_and_staging_seconds": round(get_seconds, 3),
         "solver_watchdog_seconds": round(timeout, 3),
         "jvm_budget_millis": _number(solver.get("budget_millis")),
+        "effective_jvm_budget_millis": jvm_budget,
+        "response_reserve_millis": response_reserve,
         "native_initialization_seconds": initialization,
         "model_build_seconds": model,
         "search_including_presolve_seconds": search,

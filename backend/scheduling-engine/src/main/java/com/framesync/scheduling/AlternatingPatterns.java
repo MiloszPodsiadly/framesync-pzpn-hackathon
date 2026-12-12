@@ -16,6 +16,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.SplittableRandom;
 
 /** Candidate first-leg home/away patterns for even round-robin leagues. */
 final class AlternatingPatterns {
@@ -71,12 +72,20 @@ final class AlternatingPatterns {
   /** Swapping two suffixes preserves the number of hosts in every round. */
   static List<Candidate> nearMinimum(
       RoundOnlyProblem problem, int ceiling, Runnable checkDeadline) {
+    return nearMinimum(problem, ceiling, null, checkDeadline);
+  }
+
+  static List<Candidate> nearMinimum(
+      RoundOnlyProblem problem, int ceiling, Integer diversitySeed, Runnable checkDeadline) {
     int rounds = problem.roundsPerLeg();
     Profile profile = new Profile(problem);
     Set<String> seen = new HashSet<>();
     List<Candidate> candidates = new ArrayList<>();
     for (int parity = 0; parity < 2; parity++) {
       int[] source = template(rounds, parity);
+      if (diversitySeed != null) {
+        consider(source.clone(), problem, ceiling, profile, seen, candidates);
+      }
       for (int first = 0; first < source.length; first++) {
         checkDeadline.run();
         for (int second = first + 1; second < source.length; second++) {
@@ -88,23 +97,24 @@ final class AlternatingPatterns {
             int[] changed = source.clone();
             changed[first] ^= exchange;
             changed[second] ^= exchange;
-            Arrays.sort(changed);
-            if (!distinct(changed)) {
-              continue;
-            }
-            String signature = Arrays.toString(changed);
-            if (!seen.add(signature)) {
-              continue;
-            }
-            int breaks = totalBreaks(changed, rounds, problem.mirrored());
-            if (breaks > ceiling) {
-              continue;
-            }
-            int[] domains = profile.domains(changed, rounds, problem.maximumHomeAwayStreak());
-            if (domains != null && hasDistinctAssignment(domains)) {
-              candidates.add(new Candidate(changed, domains, breaks, signature));
-            }
+            consider(changed, problem, ceiling, profile, seen, candidates);
           }
+        }
+      }
+      if (diversitySeed != null && rounds > 1) {
+        var random = new SplittableRandom(diversitySeed + parity);
+        for (int attempt = 0; attempt < 160; attempt++) {
+          checkDeadline.run();
+          int[] changed = source.clone();
+          for (int swap = 0; swap < 2; swap++) {
+            int first = random.nextInt(changed.length);
+            int second = (first + 1 + random.nextInt(changed.length - 1)) % changed.length;
+            int split = random.nextInt(1, rounds);
+            int exchange = (changed[first] ^ changed[second]) & ~((1 << split) - 1);
+            changed[first] ^= exchange;
+            changed[second] ^= exchange;
+          }
+          consider(changed, problem, ceiling, profile, seen, candidates);
         }
       }
     }
@@ -114,6 +124,31 @@ final class AlternatingPatterns {
                 .thenComparingInt(Candidate::choices)
                 .thenComparing(Candidate::signature))
         .toList();
+  }
+
+  private static void consider(
+      int[] changed,
+      RoundOnlyProblem problem,
+      int ceiling,
+      Profile profile,
+      Set<String> seen,
+      List<Candidate> candidates) {
+    Arrays.sort(changed);
+    if (!distinct(changed)) {
+      return;
+    }
+    String signature = Arrays.toString(changed);
+    if (!seen.add(signature)) {
+      return;
+    }
+    int rounds = problem.roundsPerLeg();
+    int breaks = totalBreaks(changed, rounds, problem.mirrored());
+    if (breaks <= ceiling) {
+      int[] domains = profile.domains(changed, rounds, problem.maximumHomeAwayStreak());
+      if (domains != null && hasDistinctAssignment(domains)) {
+        candidates.add(new Candidate(changed, domains, breaks, signature));
+      }
+    }
   }
 
   private static int[] template(int rounds, int anchorParity) {

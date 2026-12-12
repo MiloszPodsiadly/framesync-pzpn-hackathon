@@ -392,13 +392,19 @@ class JuryClientTests(unittest.TestCase):
 
     def test_k3_diagnostics_allow_only_selected_numeric_fields_and_known_phases(self) -> None:
         stderr = b"\n".join((
+            b"framesync-offline budget_ms=15800 reserve_ms=750",
             b"framesync-offline status=FEASIBLE elapsed_ms=923.5",
             b"framesync-offline phase=pattern-filter phase_ms=52 candidates=11",
+            b"framesync-offline phase=fixed-orientation phase_ms=110 status=FEASIBLE breaks=64 "
+            b"build_ms=8 first_ms=49 improved=1",
+            b"framesync-offline phase=fixed-orientation phase_ms=102 status=UNKNOWN breaks=64 "
+            b"build_ms=4 first_ms=-1 improved=0",
             b"framesync-offline phase=full-optimization phase_ms=423 status=FEASIBLE breaks=62",
             b"framesync-offline timing RoundSolverTiming[nativeInitialization=PT0.03S, "
             b"modelBuild=PT0.15S, search=PT0.92S, total=PT1.10S]",
             b"framesync-offline objective_bound=44.0",
             b"framesync-offline phase=private-token phase_ms=52 status=FEASIBLE breaks=62",
+            b"framesync-offline phase=fixed-orientation phase_ms=22 build_ms=1 first_ms=private-token improved=1",
             b"framesync-offline model_invalid=private-token",
         ))
         result = _k3_diagnostics(
@@ -413,8 +419,20 @@ class JuryClientTests(unittest.TestCase):
         self.assertEqual(result["first_atomic_result_seconds"], 0.91)
         self.assertEqual(result["last_atomic_result_millis"], 923.5)
         self.assertEqual(result["objective_bound"], 44.0)
+        self.assertEqual(result["objective_bound_scope"], "global")
+        self.assertEqual(result["jvm_budget_millis"], 16100)
+        self.assertEqual(result["effective_jvm_budget_millis"], 15800)
+        self.assertEqual(result["response_reserve_millis"], 750)
         self.assertEqual(result["native_initialization_seconds"], 0.03)
-        self.assertEqual([item["phase"] for item in result["phases"]], ["pattern-filter", "full-optimization"])
+        self.assertEqual(
+            [item["phase"] for item in result["phases"]],
+            ["pattern-filter", "fixed-orientation", "fixed-orientation", "full-optimization"],
+        )
+        self.assertEqual(result["phases"][1]["build_millis"], 8)
+        self.assertEqual(result["phases"][1]["first_incumbent_millis"], 49)
+        self.assertIs(result["phases"][1]["improved"], True)
+        self.assertNotIn("first_incumbent_millis", result["phases"][2])
+        self.assertIs(result["phases"][2]["improved"], False)
         self.assertNotIn("private-token", json.dumps(result))
 
 

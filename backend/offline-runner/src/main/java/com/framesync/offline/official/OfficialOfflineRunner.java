@@ -143,7 +143,7 @@ public final class OfficialOfflineRunner {
           Math.clamp(
               Integer.getInteger("framesync.solver.workers", quality.active() ? 2 : 1), 1, 2);
       int randomSeed = Integer.getInteger("framesync.solver.seed", 2027);
-      SolverOptions options = new SolverOptions(totalBudget, workers, randomSeed);
+      SolverOptions options = new SolverOptions(totalBudget, workers, randomSeed, stageTwo);
       CpSatRoundScheduleSolver solver = new CpSatRoundScheduleSolver(options);
       var execution =
           solver.solveCompetition(
