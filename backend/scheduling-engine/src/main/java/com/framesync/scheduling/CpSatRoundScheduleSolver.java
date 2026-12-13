@@ -17,7 +17,6 @@ import com.google.ortools.Loader;
 import com.google.ortools.sat.CpSolver;
 import com.google.ortools.sat.CpSolverSolutionCallback;
 import com.google.ortools.sat.CpSolverStatus;
-import com.google.ortools.sat.LinearExpr;
 import java.time.Duration;
 import java.util.BitSet;
 import java.util.HashSet;
@@ -1054,8 +1053,6 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     long started = System.nanoTime();
     int width = 2;
     int attempts = expandedMirroredSearch ? 5 : 3;
-    var distinct =
-        expandedMirroredSearch ? new DistinctBreakNeighborhoods(problem.roundsPerLeg()) : null;
     for (int attempt = 0; attempt < attempts && !best.finished(); attempt++) {
       Duration left = available(deadline, workBudget.minusNanos(System.nanoTime() - started));
       if (left.compareTo(Duration.ofMillis(180)) < 0) {
@@ -1064,44 +1061,8 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       Duration slice = left.compareTo(Duration.ofMillis(340)) < 0 ? left : Duration.ofMillis(340);
       long phaseStarted = System.nanoTime();
       int before = best.score.breaks();
-      BreakNeighborhood neighborhood;
-      if (distinct == null) {
-        neighborhood = BreakNeighborhood.around(problem, best.matches, width, attempt);
-      } else {
-        int selectedWidth = width;
-        boolean teamFocused = attempt % 2 == 1;
-        var selection =
-            distinct.next(
-                rank ->
-                    BreakNeighborhood.around(
-                        problem, best.matches, selectedWidth, rank, teamFocused),
-                width == 2,
-                () ->
-                    System.nanoTime() - phaseStarted < slice.toNanos()
-                        && !available(deadline, Duration.ofMillis(1)).isZero());
-        if (selection.isEmpty()) {
-          return;
-        }
-        var selected = selection.orElseThrow();
-        neighborhood = selected.neighborhood();
-        best.trace.accept(
-            "phase=mirrored-neighborhood-selection rank="
-                + selected.rank()
-                + " mask="
-                + neighborhood.rounds()
-                + " freeze="
-                + (width == 2)
-                + " team_focused="
-                + teamFocused
-                + " seed="
-                + (options.randomSeed() + attempt)
-                + " slice_ms="
-                + slice.toMillis()
-                + " remaining_ms="
-                + left.toMillis()
-                + " before="
-                + before);
-      }
+      BreakNeighborhood neighborhood =
+          BreakNeighborhood.around(problem, best.matches, width, attempt);
       String phase = "break-neighborhood-" + width;
       try {
         RoundModel local =
@@ -1120,12 +1081,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         if (width == 2) {
           local.retainOrientationsOutside(neighborhood, best.matches);
         }
-        LinearExpr mirroredBreaks = null;
-        if (distinct == null) {
-          RoundObjective.add(local, problem, quality, before - 2);
-        } else {
-          mirroredBreaks = RoundObjective.addEvenBreaks(local, problem, before - 2);
-        }
+        RoundObjective.add(local, problem, quality, before - 2);
         local.hint(best.matches);
         Duration budget = available(deadline, slice.minusNanos(System.nanoTime() - phaseStarted));
         if (!budget.isZero()) {
@@ -1133,10 +1089,6 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
           solver.getParameters().setRandomSeed(options.randomSeed() + attempt);
           CpSolverStatus status = solveModel(local, solver, best);
           tracePhase(phase, phaseStarted, status, best);
-          if (mirroredBreaks != null && best.score.breaks() < before && !best.finished()) {
-            refineMirroredNeighborhood(
-                local, mirroredBreaks, deadline, best, phaseStarted, slice, attempt);
-          }
         }
       } catch (DeadlineExpiredDuringModelBuild exception) {
         tracePhase(phase, phaseStarted, CpSolverStatus.UNKNOWN, best);
@@ -1146,42 +1098,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       }
       if (best.score.breaks() == before) {
         width = expandedMirroredSearch ? Math.min(width + 2, 6) : width + 2;
-      } else if (distinct != null) {
-        distinct.incumbentImproved();
       }
-    }
-  }
-
-  private void refineMirroredNeighborhood(
-      RoundModel local,
-      LinearExpr breaks,
-      RoundScheduleDeadline deadline,
-      Incumbent best,
-      long phaseStarted,
-      Duration slice,
-      int attempt) {
-    long started = System.nanoTime();
-    Duration spent = Duration.ofNanos(started - phaseStarted);
-    if (spent.compareTo(Duration.ofMillis(220)) >= 0
-        || available(deadline, slice.minus(spent)).compareTo(Duration.ofMillis(120)) < 0) {
-      return;
-    }
-
-    local.model.addLessOrEqual(breaks, best.score.breaks());
-    local.model.minimize(breaks);
-    local.model.clearHints();
-    local.hint(best.matches);
-    long now = System.nanoTime();
-    Duration budget =
-        available(
-            deadline,
-            Duration.ofNanos(
-                Math.min(phaseStarted + slice.toNanos(), started + Duration.ofMillis(250).toNanos())
-                    - now));
-    if (budget.isPositive()) {
-      CpSolver solver = newSolver(options.workerCount(), budget);
-      solver.getParameters().setRandomSeed(options.randomSeed() + attempt);
-      tracePhase("break-neighborhood-refine", started, solveModel(local, solver, best), best);
     }
   }
 
