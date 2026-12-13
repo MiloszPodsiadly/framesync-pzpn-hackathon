@@ -84,13 +84,6 @@ python -X utf8 scripts/run-pzpn-public-tests.py --package-root "$PACKAGE" --imag
 python -X utf8 scripts/run-pzpn-public-tests.py --package-root "$PACKAGE" --image framesync:final --suite all --bounded-tmp --bounded-result --measure-peak --workers 2 --seed 2027 --require-full-score
 ```
 
-Testy kodu Java w kontenerze Linux oraz testy Pythona:
-
-```powershell
-docker run --rm --mount "type=bind,source=$($PWD.Path),target=/workspace" -w /workspace gradle:9.9.3-jdk25-noble bash ./gradlew --no-daemon spotlessCheck verifyArchitectureBoundaries test
-python -X utf8 -m unittest discover -s scripts/competition -p 'test_*.py'
-```
-
 ## Bash — Linux / macOS
 
 ### 1. Pobranie projektu i budowa obrazu
@@ -157,13 +150,6 @@ PACKAGE="$(cd .datasets/pzpn2026_2/pzpn2026 && pwd -P)"
 python3 -X utf8 scripts/run-pzpn-public-tests.py --package-root "$PACKAGE" --image framesync:final --suite base --bounded-tmp --bounded-result
 python3 -X utf8 scripts/run-pzpn-public-tests.py --package-root "$PACKAGE" --image framesync:final --suite K3 --bounded-tmp --bounded-result
 python3 -X utf8 scripts/run-pzpn-public-tests.py --package-root "$PACKAGE" --image framesync:final --suite all --bounded-tmp --bounded-result --measure-peak --workers 2 --seed 2027 --require-full-score
-```
-
-Testy kodu Java w kontenerze Linux oraz testy Pythona:
-
-```bash
-docker run --rm --mount "type=bind,source=$PWD,target=/workspace" -w /workspace gradle:9.9.3-jdk25-noble bash ./gradlew --no-daemon spotlessCheck verifyArchitectureBoundaries test
-python3 -X utf8 -m unittest discover -s scripts/competition -p 'test_*.py'
 ```
 
 ## Wyniki i testy
