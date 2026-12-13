@@ -4,7 +4,6 @@
 .env
 .env.*
 .tools/
-prompts/
 .datasets/
 .jury-work/
 .jury-results/
