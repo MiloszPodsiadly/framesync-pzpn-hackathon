@@ -321,6 +321,8 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     }
     boolean splitSearch =
         !focused && largeBreakOptimization && searchBudget.compareTo(Duration.ofSeconds(8)) > 0;
+    boolean useSmallLeagueOrientationProbe =
+        SplitSearchBudget.applies(options, problem, quality, explainConflict);
     boolean interleave =
         focused
             && policy != ShortBreakPolicy.CONTINUOUS
@@ -330,7 +332,12 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         !focused
             && (largeBreakOptimization || mirroredBreakOptimization)
             && searchBudget.compareTo(Duration.ofSeconds(8)) > 0;
-    Duration localBudget = tryBreakNeighborhoods ? Duration.ofMillis(950) : Duration.ZERO;
+    boolean mirroredNeighborhoods =
+        SplitSearchBudget.appliesToMirrored(options, problem, quality, explainConflict);
+    Duration localBudget =
+        mirroredNeighborhoods
+            ? SplitSearchBudget.mirroredNeighborhoodBudget(searchBudget, best.score != null)
+            : tryBreakNeighborhoods ? Duration.ofMillis(950) : Duration.ZERO;
     Duration initialBudget = splitSearch ? searchBudget.dividedBy(3) : searchBudget;
     if (interleave) {
       initialBudget =
@@ -358,8 +365,12 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         quality.active() && SolverStatusMapper.from(cpStatus).hasSolution()
             ? solver.bestObjectiveBound()
             : null;
-    if (tryBreakNeighborhoods && cpStatus == CpSolverStatus.FEASIBLE && !best.finished()) {
-      improveBreakNeighborhoods(problem, quality, deadline, best, localBudget);
+    if (tryBreakNeighborhoods
+        && (cpStatus == CpSolverStatus.FEASIBLE
+            || (mirroredNeighborhoods && cpStatus == CpSolverStatus.UNKNOWN))
+        && !best.finished()) {
+      improveBreakNeighborhoods(
+          problem, quality, deadline, best, localBudget, mirroredNeighborhoods);
     }
     if (interleave
         && cpStatus != CpSolverStatus.OPTIMAL
@@ -404,22 +415,42 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         }
       }
     }
-    if (splitSearch
+    if ((splitSearch || (mirroredNeighborhoods && localBudget.isPositive()))
         && cpStatus != CpSolverStatus.OPTIMAL
         && cpStatus != CpSolverStatus.INFEASIBLE
         && !best.finished()) {
-      boolean optimal =
-          improveBreakBound(problem, quality, deadline, best, searchStartedAt, searchBudget);
+      boolean optimal = best.finished();
+      if (splitSearch && useSmallLeagueOrientationProbe) {
+        Duration maximumProbe =
+            SplitSearchBudget.nextBoundedPhase(
+                searchBudget,
+                Duration.ofNanos(System.nanoTime() - searchStartedAt),
+                Duration.ZERO,
+                best.score != null);
+        Duration probeBudget = available(deadline, maximumProbe);
+        if (probeBudget.compareTo(Duration.ofMillis(750)) >= 0) {
+          optimizeFixedFixtures(
+              problem, deadline, best, best.matches, true, best.score.breaks() - 2, probeBudget);
+        }
+        optimal = best.finished();
+      } else if (splitSearch) {
+        optimal =
+            improveBreakBound(problem, quality, deadline, best, searchStartedAt, searchBudget);
+      }
       Duration remaining = searchBudget.minusNanos(System.nanoTime() - searchStartedAt);
       Duration finalBudget = available(deadline, remaining);
       if (optimal || best.finished()) {
         cpStatus = CpSolverStatus.OPTIMAL;
         bound = (double) best.score.breaks();
-      } else if (!finalBudget.isZero()) {
+      } else if (finalBudget.compareTo(
+              mirroredNeighborhoods ? Duration.ofMillis(650) : Duration.ofNanos(1))
+          >= 0) {
         model.model.clearHints();
         model.hint(hintFor(problem, best));
         solver = newSolver(options.workerCount(), finalBudget);
-        solver.getParameters().setRandomSeed(options.randomSeed() + 1);
+        if (splitSearch) {
+          solver.getParameters().setRandomSeed(options.randomSeed() + 1);
+        }
         long continuationStarted = System.nanoTime();
         cpStatus = solveModel(model, solver, best);
         tracePhase("full-restart", continuationStarted, cpStatus, best);
@@ -984,7 +1015,9 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     }
     int lowerBound = best.minimumBreaks;
     for (int attempt = 0; attempt < 3 && !best.finished(); attempt++) {
-      Duration remaining = portfolioBudget.minusNanos(System.nanoTime() - portfolioStarted);
+      long now = System.nanoTime();
+      Duration elapsedPortfolio = Duration.ofNanos(now - portfolioStarted);
+      Duration remaining = portfolioBudget.minus(elapsedPortfolio);
       Duration budget = available(deadline, remaining.dividedBy(2));
       if (budget.compareTo(Duration.ofMillis(750)) < 0) {
         return false;
@@ -995,11 +1028,16 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       int ceiling = attempt == 0 ? Math.max(lowerBound, before - 4) : before - 2;
       CpSolverStatus repairStatus =
           solveBreakCap(problem, quality, deadline, best, ceiling, budget, attempt);
-      if (repairStatus == CpSolverStatus.INFEASIBLE && ceiling == before - 2) {
+      if (capProvesCurrentIncumbentOptimal(repairStatus, ceiling, before)) {
         return true;
       }
     }
     return best.finished();
+  }
+
+  static boolean capProvesCurrentIncumbentOptimal(
+      CpSolverStatus capStatus, int ceiling, int incumbentBreaks) {
+    return capStatus == CpSolverStatus.INFEASIBLE && ceiling == incumbentBreaks - 2;
   }
 
   private void improveBreakNeighborhoods(
@@ -1007,13 +1045,15 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
       RoundQuality quality,
       RoundScheduleDeadline deadline,
       Incumbent best,
-      Duration workBudget) {
+      Duration workBudget,
+      boolean expandedMirroredSearch) {
     if (best.score == null) {
       return;
     }
     long started = System.nanoTime();
     int width = 2;
-    for (int attempt = 0; attempt < 3 && !best.finished(); attempt++) {
+    int attempts = expandedMirroredSearch ? 5 : 3;
+    for (int attempt = 0; attempt < attempts && !best.finished(); attempt++) {
       Duration left = available(deadline, workBudget.minusNanos(System.nanoTime() - started));
       if (left.compareTo(Duration.ofMillis(180)) < 0) {
         return;
@@ -1028,7 +1068,14 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         RoundModel local =
             new RoundModel(
                 problem,
-                () -> ensureDeadline(deadline, "building a break neighborhood"),
+                () -> {
+                  if (expandedMirroredSearch
+                      && System.nanoTime() - phaseStarted >= slice.toNanos()) {
+                    throw new DeadlineExpiredDuringModelBuild(
+                        "Mirrored break neighborhood slice expired");
+                  }
+                  ensureDeadline(deadline, "building a break neighborhood");
+                },
                 neighborhood,
                 false);
         if (width == 2) {
@@ -1045,10 +1092,12 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
         }
       } catch (DeadlineExpiredDuringModelBuild exception) {
         tracePhase(phase, phaseStarted, CpSolverStatus.UNKNOWN, best);
-        return;
+        if (!expandedMirroredSearch || available(deadline, Duration.ofMillis(1)).isZero()) {
+          return;
+        }
       }
       if (best.score.breaks() == before) {
-        width += 2;
+        width = expandedMirroredSearch ? Math.min(width + 2, 6) : width + 2;
       }
     }
   }
@@ -1166,7 +1215,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     }
   }
 
-  private static final class Incumbent {
+  static final class Incumbent {
     final RoundOnlyProblem problem;
     final RoundQuality quality;
     final Consumer<List<RoundMatchAssignment>> publish;
@@ -1225,7 +1274,7 @@ public final class CpSatRoundScheduleSolver implements RoundScheduleSolver {
     return new CompetitionOutcome(schedule, Optional.empty(), null);
   }
 
-  private static RoundSchedulingResult incumbentOrUnresolved(
+  static RoundSchedulingResult incumbentOrUnresolved(
       Incumbent best,
       long startedAt,
       Duration nativeInitialization,
