@@ -26,5 +26,4 @@ tasks.named<Test>("test") {
         "framesync.offline.distribution",
         layout.buildDirectory.dir("install/framesync-offline").get().asFile.absolutePath,
     )
-    systemProperty("framesync.offline.project", rootProject.projectDir.absolutePath)
 }

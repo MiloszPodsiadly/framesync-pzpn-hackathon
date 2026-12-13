@@ -127,16 +127,13 @@ class PackagedCliSmokeTest {
   }
 
   private OfflineRequest parseSample(String filename) throws IOException {
-    Path project = Path.of(requiredProperty("framesync.offline.project"));
-    return new OfflineRequestParser()
-        .parse(Files.readAllBytes(project.resolve("examples/offline").resolve(filename)));
+    return new OfflineRequestParser().parse(readFixture(filename));
   }
 
   private Path writeBudgetVariant(Path workingDirectory, Duration total, Duration search)
       throws IOException {
-    Path project = Path.of(requiredProperty("framesync.offline.project"));
-    Path source = project.resolve("examples/offline/feasible-eight-team.local.json");
-    ObjectNode request = (ObjectNode) objectMapper.readTree(Files.readAllBytes(source));
+    ObjectNode request =
+        (ObjectNode) objectMapper.readTree(readFixture("feasible-eight-team.local.json"));
     ObjectNode budget = (ObjectNode) request.get("runBudget");
     budget.put("totalBudgetMillis", total.toMillis());
     budget.put("maxSearchMillis", search.toMillis());
@@ -149,9 +146,17 @@ class PackagedCliSmokeTest {
   private static ProcessResult runPackagedCli(
       Path workingDirectory, String inputFile, List<String> options, Duration timeout)
       throws IOException, InterruptedException {
-    Path project = Path.of(requiredProperty("framesync.offline.project"));
-    return runPackagedCli(
-        workingDirectory, project.resolve("examples/offline").resolve(inputFile), options, timeout);
+    Path input = Files.write(workingDirectory.resolve(inputFile), readFixture(inputFile));
+    return runPackagedCli(workingDirectory, input, options, timeout);
+  }
+
+  private static byte[] readFixture(String filename) throws IOException {
+    try (var fixture = PackagedCliSmokeTest.class.getResourceAsStream(filename)) {
+      if (fixture == null) {
+        throw new IOException("Missing packaged CLI test fixture " + filename);
+      }
+      return fixture.readAllBytes();
+    }
   }
 
   private static ProcessResult runPackagedCli(
