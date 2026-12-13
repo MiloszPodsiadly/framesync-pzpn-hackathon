@@ -1,10 +1,9 @@
-.gradle/
+﻿.gradle/
 **/build/
 .idea/
 .env
 .env.*
 .tools/
-.datasets/
 .jury-work/
 .jury-results/
 .jury-credentials/
