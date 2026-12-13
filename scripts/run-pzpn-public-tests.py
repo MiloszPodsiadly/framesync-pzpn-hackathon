@@ -25,7 +25,7 @@ from typing import Any
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_PACKAGE_ROOT = REPOSITORY_ROOT / ".datasets" / "pzpnvol2" / "pzpn2026"
+DEFAULT_PACKAGE_ROOT = REPOSITORY_ROOT / ".datasets" / "pzpn2026_2" / "pzpn2026"
 DEFAULT_LAUNCHER = REPOSITORY_ROOT / ("solve.cmd" if os.name == "nt" else "solve.sh")
 CONTAINER_SCRATCH = REPOSITORY_ROOT / ".tools" / "competition-checks"
 MAX_OUTPUT_BYTES = 256 * 1024
