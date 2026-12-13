@@ -27,7 +27,7 @@ from typing import Any
 
 API_ROOT = "https://hackathon-api.laczynaspilka.pl"
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_PACKAGE_ROOT = REPOSITORY_ROOT / ".datasets" / "pzpnvol2" / "pzpn2026"
+DEFAULT_PACKAGE_ROOT = REPOSITORY_ROOT / ".datasets" / "pzpn2026_2" / "pzpn2026"
 DEFAULT_SOLVER = REPOSITORY_ROOT / ("solve.cmd" if os.name == "nt" else "solve.sh")
 MAX_RESULT_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
