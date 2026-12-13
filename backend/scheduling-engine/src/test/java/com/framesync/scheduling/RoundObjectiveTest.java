@@ -62,6 +62,50 @@ class RoundObjectiveTest {
     assertThat(solver.solve(model.model)).isEqualTo(CpSolverStatus.INFEASIBLE);
   }
 
+  @Test
+  void minimizingAReusedCappedModelImprovesAnInitiallyFeasibleOrientation() {
+    Loader.loadNativeLibraries();
+    var problem = problem(4, RoundRobinFormat.DOUBLE, true);
+    var teams = problem.teamIds();
+    var firstLeg =
+        List.of(
+            new RoundMatchAssignment(teams.get(0), teams.get(3), 1),
+            new RoundMatchAssignment(teams.get(1), teams.get(2), 1),
+            new RoundMatchAssignment(teams.get(0), teams.get(2), 2),
+            new RoundMatchAssignment(teams.get(1), teams.get(3), 2),
+            new RoundMatchAssignment(teams.get(1), teams.get(0), 3),
+            new RoundMatchAssignment(teams.get(2), teams.get(3), 3));
+    var schedule = new ArrayList<>(firstLeg);
+    firstLeg.forEach(game -> schedule.add(reverse(game, problem.roundsPerLeg())));
+    var neighborhood = BreakNeighborhood.around(problem, schedule, 3, 0);
+    var local = new RoundModel(problem, () -> {}, neighborhood, false);
+    var quality = new RoundQuality(true, false, OptionalInt.empty(), false);
+    var validator = new RoundScheduleValidator();
+    assertThat(validator.validate(problem, schedule).isValid()).isTrue();
+    int firstBreaks = RoundQualityEvaluator.evaluate(problem, schedule, quality).breaks();
+    var objective = RoundObjective.addEvenBreaks(local, problem, firstBreaks);
+    local.hint(schedule);
+    var first = new CpSolver();
+    first.getParameters().setNumSearchWorkers(1);
+    first.getParameters().setFixVariablesToTheirHintedValue(true);
+    assertThat(first.solve(local.model)).isEqualTo(CpSolverStatus.OPTIMAL);
+    var capped = local.assignments(first::booleanValue);
+    assertThat(RoundQualityEvaluator.evaluate(problem, capped, quality).breaks())
+        .isEqualTo(firstBreaks);
+
+    local.model.clearHints();
+    local.hint(capped);
+    local.model.minimize(objective);
+    var refinement = new CpSolver();
+    refinement.getParameters().setNumSearchWorkers(1);
+    assertThat(refinement.solve(local.model)).isEqualTo(CpSolverStatus.OPTIMAL);
+    var refined = local.assignments(refinement::booleanValue);
+    assertThat(validator.validate(problem, refined).isValid()).isTrue();
+    assertThat(RoundQualityEvaluator.evaluate(problem, refined, quality).breaks())
+        .isEqualTo(6)
+        .isLessThan(firstBreaks);
+  }
+
   private static void checkAllOrientations(RoundOnlyProblem problem) {
     var teams = problem.teamIds();
     var positions = new HashMap<TeamId, Integer>();
